@@ -290,3 +290,71 @@ class PostgresDecisionStore:
         d.resolved_reason = reason
         self.save(d)
         return d
+
+    def settle_marked(
+        self,
+        decision_id: UUID | str,
+        *,
+        mark_key: str,
+        expect_mark: object,
+        expect_tenant: str | None = None,
+        origin_status: DecisionStatus | None = None,
+        target_status: DecisionStatus | None = None,
+        reason: str | None = None,
+    ) -> Decision | None:
+        """Finish a marked recovery in one conditional write (#534 r8).
+
+        Same contract as the file store's ``settle_marked``: the row is
+        read ``FOR UPDATE`` inside the transaction, so the marker and
+        status checks and the write are one step against any other
+        writer. The write lands only while the stored record still
+        carries ``mark_key`` with exactly ``expect_mark`` as its value
+        (and, when both sides name one, the caller's tenant); under
+        that guard the record is settled to ``target_status`` with
+        ``reason`` only if it still stands at ``origin_status``, any
+        other status — a settle that already landed, a terminal owner
+        answer — is preserved exactly as stored, and the marker is
+        cleared in the same UPDATE (a payload patch, never a whole-row
+        write of a caller's stale copy). Returns the finished record,
+        or None — with nothing written — when the guard does not hold.
+        """
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s FOR UPDATE",
+                (str(decision_id),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            d = _decision_from_row(*row)
+            if (d.model_extra or {}).get(mark_key) != expect_mark:
+                return None
+            if (
+                expect_tenant is not None
+                and d.tenant_id is not None
+                and str(d.tenant_id) != str(expect_tenant)
+            ):
+                return None
+            patch: dict[str, object] = {mark_key: None}
+            if (
+                target_status is not None
+                and origin_status is not None
+                and d.status is origin_status
+            ):
+                d.status = target_status
+                d.resolved_at = datetime.now(UTC)
+                d.resolved_reason = reason
+                patch["status"] = target_status.value
+                patch["resolved_at"] = d.resolved_at.isoformat()
+                patch["resolved_reason"] = reason
+            cur.execute(
+                """
+                UPDATE decisions
+                SET status = %s, resolved_at = %s, payload = payload || %s
+                WHERE id = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (d.status.value, d.resolved_at, Jsonb(patch), str(decision_id)),
+            )
+            updated = cur.fetchone()
+        return _decision_from_row(*updated) if updated is not None else None

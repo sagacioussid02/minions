@@ -176,3 +176,56 @@ class DecisionStore:
             d.__pydantic_extra__ = {**(d.__pydantic_extra__ or {}), **marks}
             self._save_unlocked(d)
         return d
+
+    def settle_marked(
+        self,
+        decision_id: UUID | str,
+        *,
+        mark_key: str,
+        expect_mark: object,
+        expect_tenant: str | None = None,
+        origin_status: DecisionStatus | None = None,
+        target_status: DecisionStatus | None = None,
+        reason: str | None = None,
+    ) -> Decision | None:
+        """Finish a marked recovery in one conditional write (#534 r8).
+
+        The write lands only while the stored record still carries
+        ``mark_key`` with exactly ``expect_mark`` as its value (and, when
+        both sides name one, the caller's tenant): a record whose marker
+        was cleared or replaced by another writer is not this caller's to
+        finish, and None is returned with nothing written. Under that
+        guard, in the same locked write: if the record still stands at
+        ``origin_status`` (and a ``target_status`` is named) it is
+        settled to the target with ``reason``; any other status — a
+        settle that already landed, a terminal owner answer — is
+        preserved exactly as stored. The marker is then cleared. The
+        record written back is the one just read under the lock, never
+        a caller's stale copy, so an owner answer that landed
+        mid-recovery is never overwritten by the recovery's settle or
+        by its marker clear."""
+        with self._locked():
+            d = self.get(decision_id)
+            if d is None:
+                return None
+            if (d.model_extra or {}).get(mark_key) != expect_mark:
+                return None
+            if (
+                expect_tenant is not None
+                and d.tenant_id is not None
+                and str(d.tenant_id) != str(expect_tenant)
+            ):
+                return None
+            if (
+                target_status is not None
+                and origin_status is not None
+                and d.status is origin_status
+            ):
+                d.status = target_status
+                d.resolved_at = datetime.now(UTC)
+                d.resolved_reason = reason
+            extra = dict(d.__pydantic_extra__ or {})
+            extra[mark_key] = None
+            d.__pydantic_extra__ = extra
+            self._save_unlocked(d)
+        return d

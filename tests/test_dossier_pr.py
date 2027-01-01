@@ -1327,6 +1327,206 @@ def test_a_reconcile_marker_waits_on_a_linked_draft_with_no_pr_url(tmp_path: Pat
     assert w.status(decision) == DecisionStatus.APPROVED
 
 
+def test_a_crew_merge_whose_settle_alone_is_lost_keeps_its_cause(tmp_path: Path) -> None:
+    """Regression (#534 r8, Dot HOLD point 1): the crew merge lands and
+    BOTH the terminal receipt and the lifecycle transition succeed —
+    only the EXECUTED settle is lost. In r7 the marker was written
+    only when the receipt or the lifecycle failed, so this ask stood
+    APPROVED with no marker, and the next pass took the hand-merge
+    branch and settled it EXECUTED with the cause rewritten to
+    "merged by hand" — the crew's merge relabelled as a human's. The
+    causal marker is now written for every successful crew effect,
+    before the receipt, the lifecycle and the settle, and clears only
+    once all three are durable, so the recovering pass finishes the
+    ask with the recorded cause and never replays the merge."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    (out,) = _sweep_at(w, NOW, decision_store=_SettleRefusingStore(w.decisions))
+    assert out.action == "blocked"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    # The receipt and the lifecycle DID land in the first pass.
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    stored = w.decisions.get(decision.id)
+    marker = stored.model_extra.get(RECONCILE_KEY) if stored and stored.model_extra else None
+    assert marker and marker["target_status"] == "executed" and marker["reason"] == "merged"
+    assert marker["origin_status"] == "approved"
+    assert marker["pr_url"] == w.gh.prs[0].html_url
+    # The recovering pass finishes the ask with the recorded cause,
+    # clears the marker, and never merges a second time.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert w.sweep() == []
+    assert len(w.gh.merged) == 1
+
+
+class _OwnerRejectsDuringTransition:
+    """Delegates to the real dossier store; the moment the recovery
+    pass attempts its lifecycle transition, the owner's answer lands
+    on the real decision store — REJECTED, with the owner's own
+    reason (#534 r8, Dot HOLD point 2)."""
+
+    def __init__(
+        self, inner: DossierDraftStore, decisions: DecisionStore, decision_id: Any
+    ) -> None:
+        self._inner = inner
+        self._decisions = decisions
+        self._decision_id = decision_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def transition_lifecycle(self, *args: Any, **kwargs: Any) -> bool:
+        self._decisions.update_status(
+            self._decision_id, DecisionStatus.REJECTED, reason="owner declined"
+        )
+        return self._inner.transition_lifecycle(*args, **kwargs)
+
+
+def test_an_owner_answer_landing_mid_recovery_is_preserved(tmp_path: Path) -> None:
+    """Regression (#534 r8, Dot HOLD point 2): a pending hand merge
+    whose lifecycle transition and TIMED_OUT settle are each refused
+    once, so the marker persists. On the recovering pass the owner's
+    REJECTED lands during the lifecycle transition — after the pass
+    read its (stale) PENDING copy of the ask, before it settles. In
+    r7 the pass settled from that stale copy with an unconditional
+    update_status, overwriting the owner's answer with TIMED_OUT /
+    "merged by hand", and the marker clear was a whole-record save of
+    the same stale copy. The recovery's settle and marker clear are
+    now one conditional store write guarded by the marker itself:
+    it settles only a record still standing at the recorded origin,
+    and preserves a terminal owner answer exactly as stored."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = _sweep_at(
+        w,
+        NOW,
+        decision_store=_TimedOutSettleRefusingStore(w.decisions),
+        dossier_store=_TransitionRefusingStore(w.dossiers),
+    )
+    assert out.action == "blocked"
+    assert w.status(decision) == DecisionStatus.PENDING
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    # The recovering pass: the owner's answer lands mid-transition.
+    racing = _OwnerRejectsDuringTransition(w.dossiers, w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, dossier_store=racing)
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    # The owner's answer stands, with the owner's reason — the
+    # recovery finished the draft and cleared its marker, and
+    # settled nothing.
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "owner declined"
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+class _ReassigningGitHub:
+    """Wraps the fake GitHub; on the first PR read, the linked draft
+    is reassigned to another repo's #7 — carrying its own merged
+    receipt — and the read returns THAT repo's merged PR (#534 r8,
+    Dot HOLD point 3)."""
+
+    def __init__(self, inner: FakeGitHub, dossiers: DossierDraftStore, draft_id: str) -> None:
+        self._inner = inner
+        self._dossiers = dossiers
+        self._draft_id = draft_id
+        self._done = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def get_pull_request(self, number: int) -> PR:
+        if not self._done:
+            self._done = True
+            current = self._dossiers.get(self._draft_id)
+            assert current is not None
+            self._dossiers.save(
+                current.model_copy(
+                    update={
+                        "pr_url": "https://github.test/other-repo/pull/7",
+                        "gh_pr_state": "merged",
+                        "last_synced_at": NOW + timedelta(minutes=1),
+                    }
+                )
+            )
+            return PR(
+                number,
+                current.commit_sha,
+                "https://github.test/other-repo/pull/7",
+                state="closed",
+                merged=True,
+            )
+        return self._inner.get_pull_request(number)
+
+
+def test_recovery_never_follows_a_reassignment_during_the_read(tmp_path: Path) -> None:
+    """Regression (#534 r8, Dot HOLD point 3): a legacy ask (no URL
+    of its own) whose hand merge left a marker recording the old
+    #7's URL, its settle lost. The recovering pass's first draft
+    read still matches the recorded URL — but during the GitHub
+    read itself the draft is reassigned to another repo's #7 and
+    the read returns that repo's merged PR. In r7 the pass re-derived
+    identity from the mutable draft, bound the response to the NEW
+    record, and passed the response's URL into the evidence and the
+    lifecycle — marking the other repo's draft MERGED. The observed
+    response must now match the recorded marker URL before anything
+    is stamped or settled, and the recorded URL is what the evidence
+    and lifecycle bind: the other draft stays PR_OPEN, the marker
+    stands, and only a later pass — seeing the reassignment in its
+    first read — clears it as superseded."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    legacy = w.decisions.get(decision.id)
+    assert legacy is not None
+    legacy.pr_url = None
+    extra = dict(legacy.model_extra or {})
+    extra[RECONCILE_KEY] = {
+        "effect": "merged",
+        "pr_number": w.gh.prs[0].number,
+        "pr_url": w.gh.prs[0].html_url,
+        "head_sha": w.gh.prs[0].head_sha,
+        "merged_at": NOW.isoformat(),
+        "origin_status": "pending",
+        "target_status": "timed_out",
+        "reason": "the dossier PR was merged by hand",
+    }
+    legacy.__pydantic_extra__ = extra
+    w.decisions.save(legacy)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    racing = _ReassigningGitHub(w.gh, w.dossiers, str(draft.id))
+    (out,) = _sweep_at(w, NOW, open_github=lambda _p: racing)
+    assert out.action == "waiting"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.PENDING
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.pr_url == "https://github.test/other-repo/pull/7"
+    # A later pass sees the reassignment in its first read: the
+    # recorded merge stands on the ask alone, the ask's recorded
+    # settle is finished, and the other repo's draft is still not
+    # this merge's to touch.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "the dossier PR was merged by hand"
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.PR_OPEN
+    assert w.gh.merged == []
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

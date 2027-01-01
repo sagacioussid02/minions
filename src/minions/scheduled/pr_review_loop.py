@@ -1718,7 +1718,7 @@ def merge_dossier_pr(
 
     Owner-approved class (task 5 census): the kill switch and the freeze
     gate this merge; crew consent does not."""
-    from minions.dossiers.pr import BLOCKED_KEY, pinned
+    from minions.dossiers.pr import BLOCKED_KEY, RECONCILE_KEY, pinned
     from minions.models.dossier import DossierStatus
 
     def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
@@ -1828,10 +1828,32 @@ def merge_dossier_pr(
     # (#534 r5): a refusal at either step (a newer verified receipt
     # already on record, the linked draft reassigned to another PR
     # between the CAS and the flip, a transient store failure) leaves
-    # the draft exactly as it was and marks the ask with RECONCILE_KEY,
-    # so the sweep's reconciling pass finishes the receipt and the
-    # lifecycle from read-only GitHub reads — never a second merge.
+    # the draft exactly as it was for the sweep's reconciling pass to
+    # finish from read-only GitHub reads — never a second merge.
+    #
+    # The causal marker is written for EVERY successful crew effect
+    # (#534 r8), before the receipt, the lifecycle and the settle —
+    # not only when one of those writes fails. In r7 a merge whose
+    # receipt and lifecycle both landed but whose settle alone was
+    # lost left no marker, so the next pass took the hand-merge
+    # branch below and settled the ask with the cause rewritten to
+    # "merged by hand": the crew's effect relabelled as a human's.
+    # The marker now stands from the moment the merge lands and
+    # clears only once the receipt, the lifecycle AND the settle are
+    # all durable; the failure between the external success and the
+    # marker write itself remains the one uncertain window, and it is
+    # reconciled from the marker, never replayed.
     merged_at = now or datetime.now(tz=UTC)
+    _record_merge_reconcile(
+        decision_store,
+        decision,
+        number=number,
+        pr_url=pr.html_url,
+        head_sha=head_sha,
+        merged_at=merged_at,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+    )
     reconciled = _terminal_evidence_recorded(
         decision,
         "merged",
@@ -1847,18 +1869,15 @@ def merge_dossier_pr(
         merged_at=merged_at,
         pr_url=pr.html_url,
     )
-    if not reconciled:
-        _record_merge_reconcile(
-            decision_store,
-            decision,
-            number=number,
-            pr_url=pr.html_url,
-            head_sha=head_sha,
-            merged_at=merged_at,
-            target_status=DecisionStatus.EXECUTED,
-            reason="merged",
-        )
-    decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
+    settled = decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
+    if reconciled:
+        # Everything the marker records is durable, so it clears —
+        # with the settled fields copied back onto this object first,
+        # so the clear's save cannot clobber the settle it follows.
+        decision.status = settled.status
+        decision.resolved_at = settled.resolved_at
+        decision.resolved_reason = settled.resolved_reason
+        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
     return out("merged")
 
 
@@ -2296,18 +2315,26 @@ def _reconcile_merged_dossier(
     or still PENDING/APPROVED (the settle write after the marker was
     lost). This pass re-reads the PR — read-only — and retries the
     terminal evidence and the conditional lifecycle transition, bound
-    to the exact PR URL the marker recorded (#534 r7). The key clears
+    to the exact PR URL the marker recorded (#534 r7): the response
+    must name that recorded URL before anything is stamped or settled,
+    and the recorded URL — never the response's own claim — is what
+    the evidence and the lifecycle bind, so a reassignment landing
+    during the read itself is never followed (#534 r8). A marker that
+    records no verified URL anywhere stays unverified. The key clears
     only once everything the marker records is durable: the matched
     receipt + lifecycle — or a confirmed permanent supersession of
     the draft — AND, when the ask is still unsettled at the status
     the marker was recorded from, the ask's own settle, finished here
-    with the marker's recorded target status and cause. A settled
-    status is never reopened or rewritten, a terminal owner answer is
-    never touched, and no cause is ever claimed from this pass's own
-    external read: the only cause it can apply is the one recorded on
-    the marker when the merge happened. A marker recorded before r7
-    carries no cause, so its ask is left for the ordinary paths.
-    Anything else leaves the key in place for a later pass.
+    with the marker's recorded target status and cause. That finish
+    is one conditional store write guarded by the marker itself
+    (#534 r8): a settled status is never reopened or rewritten, a
+    terminal owner answer is never touched — even one that landed
+    mid-pass, after this pass read its stale copy of the ask — and
+    no cause is ever claimed from this pass's own external read: the
+    only cause it can apply is the one recorded on the marker when
+    the merge happened. A marker recorded before r7 carries no cause,
+    so its ask is left for the ordinary paths. Anything else leaves
+    the key in place for a later pass.
     """
     from minions.dossiers.pr import RECONCILE_KEY, pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -2318,8 +2345,8 @@ def _reconcile_merged_dossier(
             decision_id=str(decision.id), project=decision.project, action=action, reason=reason
         )
 
-    key = _dossier_extra(decision).get(RECONCILE_KEY)
-    key = key if isinstance(key, dict) else {}
+    raw_key = _dossier_extra(decision).get(RECONCILE_KEY)
+    key = raw_key if isinstance(raw_key, dict) else {}
     number = key.get("pr_number")
     if number is None:
         number = pinned(decision)[0]
@@ -2342,37 +2369,61 @@ def _reconcile_merged_dossier(
     if not isinstance(recorded_reason, str) or not recorded_reason:
         recorded_reason = None
 
-    def finish_ask() -> None:
-        """Complete the ask's recorded settle, if it is still owed.
+    # The settlement this pass may apply (#534 r8): only the cause the
+    # marker recorded, and only onto the status it was recorded from.
+    origin: DecisionStatus | None = None
+    if origin_status in (DecisionStatus.PENDING.value, DecisionStatus.APPROVED.value):
+        origin = DecisionStatus(origin_status)
+    settle_target = target if (origin is not None and recorded_reason is not None) else None
 
-        Runs only while the ask still stands at the status the marker
-        was recorded from — a durable settle, a terminal owner answer,
-        or a status the owner moved the ask to afterwards is never
-        rewritten. The write is idempotent (a settle that landed but
-        whose answer was lost leaves the ask at the target, where this
-        no longer applies) and a failure propagates, so the marker —
-        cleared only after this returns — stands for the next pass.
-        The settled fields are copied back onto this pass's object:
-        the marker clear that follows is a full save of it, and must
-        not clobber the settle it was ordered after.
+    def complete_recovery() -> bool:
+        """Finish everything the marker records, in one conditional
+        write (#534 r8).
+
+        The settle and the marker clear used to be two writes off
+        this pass's stale copy of the ask: an owner answer landing
+        between them — REJECTED, with its own reason — was
+        overwritten by the recovery's unconditional settle, and the
+        clear was a whole-record save of the same stale copy. The
+        store's ``settle_marked`` is one locked write guarded by the
+        exact marker this pass read: it settles only a record still
+        standing at the recorded origin, preserves any other status
+        (a settle that already landed, a terminal owner answer)
+        exactly as stored, and clears the marker in the same write —
+        a patch of the freshly read record, never a stale save. The
+        write is idempotent (a settle that landed but whose answer
+        was lost leaves the ask at the target, where the settle leg
+        no longer applies) and a failure propagates, so the marker
+        stands for the next pass. False means the stored marker is
+        no longer this pass's — another writer owns the recovery
+        now — and nothing was written; the pass waits rather than
+        clear a marker it did not finish.
         """
-        if (
-            target is not None
-            and recorded_reason is not None
-            and decision.status.value == origin_status
-            and decision.status in (DecisionStatus.PENDING, DecisionStatus.APPROVED)
-        ):
-            settled = decision_store.update_status(decision.id, target, reason=recorded_reason)
-            decision.status = settled.status
-            decision.resolved_at = settled.resolved_at
-            decision.resolved_reason = settled.resolved_reason
+        done = decision_store.settle_marked(
+            decision.id,
+            mark_key=RECONCILE_KEY,
+            expect_mark=raw_key,
+            expect_tenant=decision.tenant_id,
+            origin_status=origin,
+            target_status=settle_target,
+            reason=recorded_reason if settle_target is not None else None,
+        )
+        if done is None:
+            return False
+        decision.status = done.status
+        decision.resolved_at = done.resolved_at
+        decision.resolved_reason = done.resolved_reason
+        return True
 
     def superseded(reason: str) -> DossierSweepOutcome:
         # The draft is permanently not this merge's to touch; the
         # recorded merge stands on the ask alone, so the ask's own
         # recorded settle is all that remains to make durable.
-        finish_ask()
-        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+        if not complete_recovery():
+            return out(
+                "waiting",
+                "the recorded merge changed under this pass; a later pass reconciles",
+            )
         return out("gone", reason)
 
     try:
@@ -2401,7 +2452,21 @@ def _reconcile_merged_dossier(
         )
     if draft.status is DossierStatus.SUPERSEDED:
         return superseded("the linked draft was superseded; the recorded merge stands")
+    if recorded_url is None:
+        # Neither the marker nor the ask names a verified URL for the
+        # recorded merge (#534 r8): the draft's current URL is not a
+        # substitute — it may have been reassigned since the merge —
+        # so the marker stays unverified rather than guess an identity.
+        return out("waiting", "the recorded merge names no verified PR URL; cannot reconcile")
     pr = github.get_pull_request(number)
+    if getattr(pr, "html_url", None) != recorded_url:
+        # The read must name the PR the marker recorded, exactly
+        # (#534 r8). A response for any other URL — the same number
+        # in another repo, after a reassignment that landed during
+        # this very read — stamps and settles nothing, and the
+        # recorded URL, never the response's own claim, is what the
+        # evidence and the lifecycle bind below.
+        return out("waiting", "the GitHub response did not match the recorded pull request")
     if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
         return out("waiting", "the GitHub response did not match the asked-about pull request")
     if not pr.merged:
@@ -2412,7 +2477,7 @@ def _reconcile_merged_dossier(
         dossier_store=dossier_store,
         pr_title=getattr(pr, "title", None),
         now=now,
-        pr_url=pr.html_url,
+        pr_url=recorded_url,
     ):
         return out("waiting", "the merge's terminal observation is not recorded yet")
     merged_at = now or datetime.now(tz=UTC)
@@ -2426,14 +2491,17 @@ def _reconcile_merged_dossier(
         dossier_store=dossier_store,
         status=DossierStatus.MERGED,
         merged_at=merged_at,
-        pr_url=pr.html_url,
+        pr_url=recorded_url,
     ):
         return out(
             "waiting",
             "the merge's receipt is recorded, but the draft lifecycle is not reconciled yet",
         )
-    finish_ask()
-    _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+    if not complete_recovery():
+        return out(
+            "waiting",
+            "the recorded merge changed under this pass; a later pass reconciles",
+        )
     return out("gone", "the recorded merge's terminal receipt is reconciled")
 
 

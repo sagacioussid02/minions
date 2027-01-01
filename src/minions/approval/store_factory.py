@@ -42,6 +42,17 @@ class DecisionStoreLike(Protocol):
     def mark_pending(
         self, decision_id: UUID | str, marks: dict[str, object]
     ) -> Decision | None: ...
+    def settle_marked(
+        self,
+        decision_id: UUID | str,
+        *,
+        mark_key: str,
+        expect_mark: object,
+        expect_tenant: str | None = None,
+        origin_status: DecisionStatus | None = None,
+        target_status: DecisionStatus | None = None,
+        reason: str | None = None,
+    ) -> Decision | None: ...
 
 
 def make_decision_store(json_path: Path) -> DecisionStoreLike:
