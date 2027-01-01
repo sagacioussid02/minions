@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -15,6 +16,18 @@ class DossierStoreLike(Protocol):
     def save(self, draft: DossierDraft) -> DossierDraft: ...
     def record_open_observation(self, draft: DossierDraft) -> bool: ...
     def record_terminal_observation(self, draft: DossierDraft) -> bool: ...
+
+    def transition_lifecycle(
+        self,
+        draft_id: str,
+        *,
+        project: str,
+        pr_number: int | None,
+        pr_url: str | None,
+        gh_pr_state: str,
+        status: DossierStatus,
+        merged_at: datetime | None = None,
+    ) -> bool: ...
     def get(self, draft_id: str) -> DossierDraft | None: ...
     def list_all(self) -> list[DossierDraft]: ...
     def list_for_project(

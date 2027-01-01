@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from typing import Any
 
 from psycopg.types.json import Jsonb
 
@@ -126,6 +128,63 @@ class PostgresDossierDraftStore:
                     draft.gh_pr_state,
                     draft.gh_pr_state,
                     draft.gh_pr_state,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def transition_lifecycle(
+        self,
+        draft_id: str,
+        *,
+        project: str,
+        pr_number: int | None,
+        pr_url: str | None,
+        gh_pr_state: str,
+        status: DossierStatus,
+        merged_at: datetime | None = None,
+    ) -> bool:
+        """One conditional UPDATE moving the local lifecycle (#534 r5).
+
+        The lifecycle counterpart of ``record_terminal_observation``:
+        the status (column and payload) — and ``merged_at`` when given —
+        change only when the row still IS the verified record: same
+        project, PR number and (when the ask carries one) PR URL, still
+        holding the durable terminal receipt (``gh_pr_state`` with its
+        observation stamp), and still live (``pr_open``) or already at
+        the target status. A refused transition writes nothing, so a
+        reassignment or a newer receipt landing between the evidence
+        CAS and this write is never overwritten.
+        """
+        if gh_pr_state not in ("merged", "closed"):
+            return False
+        patch: dict[str, Any] = {"status": status.value}
+        if merged_at is not None:
+            patch["merged_at"] = merged_at.isoformat()
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE dossier_drafts
+                SET status = %s,
+                    merged_at = COALESCE(%s, merged_at),
+                    payload = payload || %s
+                WHERE id = %s AND project = %s
+                  AND pr_number IS NOT DISTINCT FROM %s
+                  AND (%s IS NULL OR pr_url = %s)
+                  AND payload->>'gh_pr_state' = %s
+                  AND payload->>'last_synced_at' IS NOT NULL
+                  AND status IN ('pr_open', %s)
+                """,
+                (
+                    status.value,
+                    merged_at,
+                    Jsonb(patch),
+                    str(draft_id),
+                    project,
+                    pr_number,
+                    pr_url,
+                    pr_url,
+                    gh_pr_state,
+                    status.value,
                 ),
             )
             return cur.rowcount == 1

@@ -12,7 +12,14 @@ import pytest
 
 from minions.approval.store import DecisionStore
 from minions.dossiers.analysis import AnalysisDeps, run_dossier_analysis
-from minions.dossiers.pr import BLOCKED_KEY, BRANCH, CLOSED_KEY, HEAD_SHA_KEY, open_and_ask
+from minions.dossiers.pr import (
+    BLOCKED_KEY,
+    BRANCH,
+    CLOSED_KEY,
+    HEAD_SHA_KEY,
+    RECONCILE_KEY,
+    open_and_ask,
+)
 from minions.dossiers.store import DossierDraftStore
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -844,6 +851,151 @@ def test_a_decline_close_retries_until_the_terminal_receipt_lands(
     assert got.gh_pr_state == "closed" and got.last_synced_at == NOW
     stored = w.decisions.get(decision.id)
     assert stored is not None and (stored.model_extra or {}).get(CLOSED_KEY)
+
+
+# ---- the lifecycle write is itself conditional (#534 r5) --------------------
+
+
+class _ReassignAfterTerminalCAS:
+    """Delegates to the real store; the moment a terminal observation
+    lands for the asked-about PR, the same draft id is reassigned to
+    PR #8 with a pr_open lifecycle and a newer verified open stamp —
+    the interleave the r4 fixtures missed because they raced before
+    the CAS, not after it."""
+
+    def __init__(self, inner: DossierDraftStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def record_terminal_observation(self, draft: DossierDraft) -> bool:
+        landed = self._inner.record_terminal_observation(draft)
+        if landed:
+            current = self._inner.get(str(draft.id))
+            assert current is not None
+            self._inner.save(
+                current.model_copy(
+                    update={
+                        "pr_number": 8,
+                        "pr_url": "https://github.test/pr/8",
+                        "gh_pr_state": "open",
+                        "last_synced_at": NOW + timedelta(minutes=1),
+                    }
+                )
+            )
+        return landed
+
+
+def test_a_post_cas_reassignment_survives_an_approved_merge(tmp_path: Path) -> None:
+    """Regression (#534 r5, Dot fixture 1 of 3): the terminal CAS lands,
+    then the draft is reassigned to PR #8 before the lifecycle write.
+    The r4 check-then-save overwrote #8's record with MERGED from #7's
+    evidence. The #7 merge still settles on the ask; the reassigned
+    draft is not this merge's to touch, and the reconcile marker the
+    ask carries clears as superseded without touching it either."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    reassigning = _ReassignAfterTerminalCAS(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=reassigning)
+    assert out.action == "merged"
+    assert w.gh.merged and w.status(decision) == DecisionStatus.EXECUTED
+    got = _observed(w, draft)
+    assert got.pr_number == 8 and got.pr_url == "https://github.test/pr/8"
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state == "open" and got.last_synced_at == NOW + timedelta(minutes=1)
+    # The reconciliation the ask carries sees the supersession and
+    # clears without touching the draft or merging again.
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert len(w.gh.merged) == 1
+    got = _observed(w, draft)
+    assert got.pr_number == 8 and got.status is DossierStatus.PR_OPEN
+
+
+def test_a_post_cas_reassignment_survives_a_hand_merge(tmp_path: Path) -> None:
+    """Regression (#534 r5, Dot fixture 2 of 3): the same interleave on
+    the sweep's pending path — the PR was merged by hand, the terminal
+    CAS lands, the draft is reassigned, and the lifecycle write must
+    not mark PR #8's record MERGED on PR #7's evidence."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    reassigning = _ReassignAfterTerminalCAS(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=reassigning)
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    got = _observed(w, draft)
+    assert got.pr_number == 8 and got.pr_url == "https://github.test/pr/8"
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state == "open" and got.last_synced_at == NOW + timedelta(minutes=1)
+
+
+def test_a_post_cas_reassignment_survives_a_decline(tmp_path: Path) -> None:
+    """Regression (#534 r5, Dot fixture 3 of 3): the decline closes the
+    PR and the terminal CAS lands, then the draft is reassigned before
+    the KEPT write. The reassigned record must not become KEPT, and
+    CLOSED_KEY must not be written over an uncompleted lifecycle — the
+    decline itself stands (the owner is never asked again) and the
+    reconciliation stays retryable, without a second comment or close."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.REJECTED)
+    reassigning = _ReassignAfterTerminalCAS(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=reassigning)
+    assert out.action == "waiting"
+    assert w.gh.prs[0].state == "closed" and len(w.gh.comments) == 1
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(CLOSED_KEY)
+    got = _observed(w, draft)
+    assert got.pr_number == 8 and got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state == "open"
+    # Retryable and quiet: the next pass adds no comment, touches nothing.
+    (out,) = _sweep_at(w, NOW, dossier_store=reassigning)
+    assert out.action == "waiting"
+    assert len(w.gh.comments) == 1
+    got = _observed(w, draft)
+    assert got.pr_number == 8 and got.status is DossierStatus.PR_OPEN
+
+
+def test_a_merge_whose_receipt_failed_is_reconciled_by_a_later_sweep(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r5, Dot fixture 4): the crew merge lands but the
+    terminal receipt is refused (a transient store failure). The merge
+    effect is recorded on the ask (EXECUTED) with a reconcile marker;
+    the draft stays PR_OPEN. A later sweep with a working store picks
+    the ask up again, re-reads the PR read-only — never a second
+    merge — and finishes the receipt and the lifecycle, clearing the
+    marker."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    refusing = _TerminalRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "merged"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    assert len(w.gh.merged) == 1
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state is None
+    # A later sweep reconciles from the read alone.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(w.gh.merged) == 1
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED
+    assert got.gh_pr_state == "merged" and got.last_synced_at == NOW
+    assert got.merged_at == NOW
 
 
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:

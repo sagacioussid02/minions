@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from minions.dossiers import DossierDraftStore
 from minions.models.dossier import DossierDraft, DossierSection, DossierStatus
@@ -105,3 +106,82 @@ def test_save_updates_existing(tmp_path: Path) -> None:
     assert fetched.status is DossierStatus.PR_OPEN
     assert fetched.pr_number == 42
     assert len(store.list_all()) == 1
+
+
+# ---- transition_lifecycle: one conditional lifecycle write (#534 r5) --------
+
+
+def _receipted(store: DossierDraftStore, **over: object) -> DossierDraft:
+    """A pr_open draft holding a stamped merged receipt for PR 7."""
+    d = _make(status=DossierStatus.PR_OPEN)
+    d.pr_number = 7
+    d.pr_url = "https://github.test/pr/7"
+    d.gh_pr_state = "merged"
+    d.last_synced_at = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    for k, v in over.items():
+        setattr(d, k, v)
+    store.save(d)
+    return d
+
+
+def _transition(store: DossierDraftStore, d: DossierDraft, **over: object) -> bool:
+    kwargs: dict[str, Any] = {
+        "project": d.project,
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "gh_pr_state": "merged",
+        "status": DossierStatus.MERGED,
+    }
+    kwargs.update(over)
+    return store.transition_lifecycle(str(d.id), **kwargs)
+
+
+def test_transition_lifecycle_lands_on_the_verified_record(tmp_path: Path) -> None:
+    store = DossierDraftStore(tmp_path / "dossier_drafts.json")
+    d = _receipted(store)
+    merged_at = datetime(2026, 12, 8, 12, 5, tzinfo=UTC)
+    assert _transition(store, d, merged_at=merged_at) is True
+    fetched = store.get(str(d.id))
+    assert fetched is not None
+    assert fetched.status is DossierStatus.MERGED
+    assert fetched.merged_at == merged_at
+    # Evidence fields are not the transition's to rewrite.
+    assert fetched.gh_pr_state == "merged"
+    assert fetched.last_synced_at == datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    # Idempotent: already at the target status, the write still lands.
+    assert _transition(store, d) is True
+
+
+def test_transition_lifecycle_refuses_a_reassigned_record(tmp_path: Path) -> None:
+    store = DossierDraftStore(tmp_path / "dossier_drafts.json")
+    d = _receipted(store)
+    # The same draft id now names PR #8 with a newer open stamp.
+    moved = store.get(str(d.id))
+    assert moved is not None
+    store.save(
+        moved.model_copy(
+            update={
+                "pr_number": 8,
+                "pr_url": "https://github.test/pr/8",
+                "gh_pr_state": "open",
+                "last_synced_at": datetime(2026, 12, 8, 12, 1, tzinfo=UTC),
+            }
+        )
+    )
+    assert _transition(store, d) is False
+    fetched = store.get(str(d.id))
+    assert fetched is not None
+    assert fetched.pr_number == 8 and fetched.status is DossierStatus.PR_OPEN
+
+
+def test_transition_lifecycle_refuses_without_a_stamped_receipt(tmp_path: Path) -> None:
+    store = DossierDraftStore(tmp_path / "dossier_drafts.json")
+    # A bare terminal state with no observation stamp is a claim, not a
+    # receipt (#534 r4): the lifecycle must not follow it.
+    d = _receipted(store, last_synced_at=None)
+    assert _transition(store, d) is False
+    # And a draft settled by another path (kept) is not flipped either.
+    d2 = _receipted(store, status=DossierStatus.KEPT)
+    assert _transition(store, d2) is False
+    fetched = store.get(str(d2.id))
+    assert fetched is not None and fetched.status is DossierStatus.KEPT

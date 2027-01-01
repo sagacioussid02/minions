@@ -31,6 +31,7 @@ PR_NUMBER_KEY = "dossier_pr_number"
 HEAD_SHA_KEY = "dossier_head_sha"
 CLOSED_KEY = "dossier_pr_closed_at"
 BLOCKED_KEY = "dossier_merge_blocked"
+RECONCILE_KEY = "dossier_merge_reconcile"
 SUPERSEDED = "superseded: a newer dossier or a new push is on the PR"
 
 

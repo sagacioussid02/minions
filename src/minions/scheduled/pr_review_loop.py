@@ -1558,12 +1558,51 @@ def _save_extra(store: Any, decision: Decision, **changes: Any) -> None:
     store.save(decision)
 
 
-def _set_draft(dossier_store: Any, draft_id: str | None, **update: Any) -> None:
-    if not draft_id or dossier_store is None:
-        return
-    draft = dossier_store.get(draft_id)
-    if draft is not None:
-        dossier_store.save(draft.model_copy(update=update))
+def _transition_draft_lifecycle(
+    decision: Decision,
+    state: str,
+    *,
+    dossier_store: Any,
+    status: Any,
+    merged_at: datetime | None = None,
+) -> bool:
+    """Move the linked draft's lifecycle, conditioned on the verified
+    record (#534 r5).
+
+    The evidence CAS (``record_terminal_observation``) and the lifecycle
+    write used to be a check followed by a full-record save: a
+    reassignment landing between them was overwritten with the old PR's
+    outcome. The store's ``transition_lifecycle`` is one conditional
+    write — it lands only when the stored draft still names this ask's
+    project/PR/URL and still holds the terminal receipt (``state``,
+    with its observation stamp) the transition is based on. A refused
+    transition writes nothing. Quiet False on any failure, like the
+    evidence helpers: a refused lifecycle never sinks the sweep.
+    """
+    from minions.dossiers.pr import pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+
+    if dossier_store is None or state not in ("merged", "closed"):
+        return False
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if not draft_id:
+        return False
+    number, _, _ = pinned(decision)
+    if number is None:
+        return False
+    with suppress(Exception):
+        return bool(
+            dossier_store.transition_lifecycle(
+                str(draft_id),
+                project=decision.project,
+                pr_number=number,
+                pr_url=getattr(decision, "pr_url", None),
+                gh_pr_state=state,
+                status=status,
+                merged_at=merged_at,
+            )
+        )
+    return False
 
 
 def merge_dossier_pr(
@@ -1580,7 +1619,7 @@ def merge_dossier_pr(
 
     Owner-approved class (task 5 census): the kill switch and the freeze
     gate this merge; crew consent does not."""
-    from minions.dossiers.pr import BLOCKED_KEY, pinned
+    from minions.dossiers.pr import BLOCKED_KEY, RECONCILE_KEY, pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
     from minions.models.dossier import DossierStatus
 
@@ -1590,7 +1629,6 @@ def merge_dossier_pr(
         )
 
     number, head_sha, path = pinned(decision)
-    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
     if decision.status != DecisionStatus.APPROVED:
         return out("waiting", "not approved")
     if number is None or not head_sha or not path:
@@ -1615,7 +1653,9 @@ def merge_dossier_pr(
                 "waiting",
                 "the PR was merged by hand, but that terminal observation is not recorded yet",
             )
-        _set_draft(dossier_store, draft_id, status=DossierStatus.MERGED)
+        _transition_draft_lifecycle(
+            decision, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
+        )
         decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
         return out("gone", "already merged")
     if pr.state != "open":
@@ -1663,24 +1703,42 @@ def merge_dossier_pr(
     # The merge is executed and irreversible: the effect is recorded on
     # the ask itself (EXECUTED below) and never replayed. The draft is
     # touched only through the identity-bound terminal CAS — the
-    # evidence stamp lands there or nowhere — and the lifecycle flip
-    # follows the recorded evidence: a refused CAS (a newer verified
-    # receipt already on record, or the linked draft now naming another
-    # PR) leaves the draft exactly as it was for a later reconciling
-    # pass, instead of regressing the receipt or marking a different
-    # PR's draft merged (#534 r4).
-    if _terminal_evidence_recorded(
+    # evidence stamp lands there or nowhere — and the lifecycle flip is
+    # itself one conditional store write on that recorded evidence
+    # (#534 r5): a refusal at either step (a newer verified receipt
+    # already on record, the linked draft reassigned to another PR
+    # between the CAS and the flip, a transient store failure) leaves
+    # the draft exactly as it was and marks the ask with RECONCILE_KEY,
+    # so the sweep's reconciling pass finishes the receipt and the
+    # lifecycle from read-only GitHub reads — never a second merge.
+    merged_at = now or datetime.now(tz=UTC)
+    reconciled = _terminal_evidence_recorded(
         decision,
         "merged",
         dossier_store=dossier_store,
         pr_title=getattr(pr, "title", None),
         now=now,
-    ):
-        _set_draft(
-            dossier_store,
-            draft_id,
-            status=DossierStatus.MERGED,
-            merged_at=now or datetime.now(tz=UTC),
+    ) and _transition_draft_lifecycle(
+        decision,
+        "merged",
+        dossier_store=dossier_store,
+        status=DossierStatus.MERGED,
+        merged_at=merged_at,
+    )
+    if not reconciled and _dossier_extra(decision).get(DRAFT_ID_KEY):
+        # Only a linked draft has a receipt/lifecycle to reconcile; an
+        # ask without one stands on the recorded merge alone, as before.
+        _save_extra(
+            decision_store,
+            decision,
+            **{
+                RECONCILE_KEY: {
+                    "effect": "merged",
+                    "pr_number": number,
+                    "head_sha": head_sha,
+                    "merged_at": merged_at.isoformat(),
+                }
+            },
         )
     decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
     return out("merged")
@@ -1742,7 +1800,35 @@ def close_declined_dossier_pr(
                 action="waiting",
                 reason="the dossier PR was closed, but that terminal observation is not recorded yet",
             )
-    _set_draft(dossier_store, _dossier_extra(decision).get(DRAFT_ID_KEY), status=DossierStatus.KEPT)
+        # The lifecycle gate applies exactly when a draft write would:
+        # an ask with no linked draft (or no store) has no lifecycle to
+        # condition, and settles as before.
+        linked_draft = _dossier_extra(decision).get(DRAFT_ID_KEY)
+        if (
+            dossier_store is not None
+            and linked_draft
+            and not _transition_draft_lifecycle(
+                decision,
+                "merged" if pr.merged else "closed",
+                dossier_store=dossier_store,
+                status=DossierStatus.KEPT,
+            )
+        ):
+            # The evidence landed, but the lifecycle write itself was
+            # refused — the linked draft changed under this ask (a
+            # reassignment, or another path's settle) between the CAS
+            # and the flip. CLOSED_KEY is written only over a completed
+            # lifecycle, so a later pass retries the reconciliation
+            # instead of stranding the changed draft under this PR's
+            # decline (#534 r5). The decline itself stays recorded; the
+            # retry's read sees the PR already closed, so nothing is
+            # commented on or closed twice.
+            return DossierSweepOutcome(
+                decision_id=str(decision.id),
+                project=decision.project,
+                action="waiting",
+                reason="the dossier PR was closed, but the draft's lifecycle is not reconciled yet",
+            )
     _save_extra(decision_store, decision, **{CLOSED_KEY: (now or datetime.now(tz=UTC)).isoformat()})
     return DossierSweepOutcome(
         decision_id=str(decision.id), project=decision.project, action="closed"
@@ -2053,6 +2139,100 @@ def _stamp_open_observation(
     return False
 
 
+def _reconcile_merged_dossier(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    dossier_store: Any,
+    now: datetime | None = None,
+) -> DossierSweepOutcome:
+    """Finish a crew merge whose terminal receipt did not land (#534 r5).
+
+    The merge itself already happened and is recorded on the ask
+    (EXECUTED + RECONCILE_KEY); it is never replayed. This pass only
+    re-reads the PR — read-only — and retries the terminal evidence and
+    the conditional lifecycle transition. The key clears only on a
+    durable matched receipt + lifecycle, or on permanent supersession
+    of the draft: the linked record now names a different PR, or its
+    lifecycle was settled as superseded. Anything else leaves the key
+    in place for a later pass.
+    """
+    from minions.dossiers.pr import RECONCILE_KEY, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
+        return DossierSweepOutcome(
+            decision_id=str(decision.id), project=decision.project, action=action, reason=reason
+        )
+
+    key = _dossier_extra(decision).get(RECONCILE_KEY)
+    key = key if isinstance(key, dict) else {}
+    number = key.get("pr_number")
+    if number is None:
+        number = pinned(decision)[0]
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if dossier_store is None or not draft_id or number is None:
+        return out("waiting", "the merge reconciliation is missing its draft or PR")
+    try:
+        draft = dossier_store.get(str(draft_id))
+    except Exception:  # noqa: BLE001 - reconciliation must never sink the sweep
+        draft = None
+    if draft is None:
+        return out("waiting", "the merge reconciliation's draft is not readable yet")
+    ask_url = getattr(decision, "pr_url", None)
+    if (
+        draft.project != decision.project
+        or draft.pr_number != number
+        or not draft.pr_url
+        or (ask_url and draft.pr_url != ask_url)
+    ):
+        # The linked draft now names a different PR: for this ask the
+        # draft is permanently superseded, and the recorded merge
+        # stands on the ask alone. Nothing here is this merge's to
+        # touch.
+        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+        return out(
+            "gone",
+            "the linked draft now names a different pull request; the recorded merge stands",
+        )
+    if draft.status is DossierStatus.SUPERSEDED:
+        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+        return out("gone", "the linked draft was superseded; the recorded merge stands")
+    pr = github.get_pull_request(number)
+    if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
+        return out("waiting", "the GitHub response did not match the asked-about pull request")
+    if not pr.merged:
+        return out("waiting", "GitHub does not yet show the recorded merge")
+    if not _terminal_evidence_recorded(
+        decision,
+        "merged",
+        dossier_store=dossier_store,
+        pr_title=getattr(pr, "title", None),
+        now=now,
+    ):
+        return out("waiting", "the merge's terminal observation is not recorded yet")
+    merged_at = now or datetime.now(tz=UTC)
+    raw_merged_at = key.get("merged_at")
+    if isinstance(raw_merged_at, str):
+        with suppress(ValueError):
+            merged_at = datetime.fromisoformat(raw_merged_at)
+    if not _transition_draft_lifecycle(
+        decision,
+        "merged",
+        dossier_store=dossier_store,
+        status=DossierStatus.MERGED,
+        merged_at=merged_at,
+    ):
+        return out(
+            "waiting",
+            "the merge's receipt is recorded, but the draft lifecycle is not reconciled yet",
+        )
+    _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+    return out("gone", "the recorded merge's terminal receipt is reconciled")
+
+
 def sweep_dossier_prs(
     decisions: list[Decision],
     *,
@@ -2065,12 +2245,14 @@ def sweep_dossier_prs(
     now: datetime | None = None,
 ) -> list[DossierSweepOutcome]:
     """Every dossier ask, one pass: merge the approved, close the declined,
-    re-ask where the head moved. One project's failure never stops another.
+    re-ask where the head moved, and reconcile a recorded merge whose
+    terminal receipt did not land (#534 r5). One project's failure never
+    stops another.
 
     ``kill_switch_off`` defaults to the fleet switch (``MINIONS_AUTONOMY``);
     when off, approved dossier PRs wait instead of merging (owner-approved
     class, task 5 census)."""
-    from minions.dossiers.pr import CLOSED_KEY, is_dossier_merge, pinned
+    from minions.dossiers.pr import CLOSED_KEY, RECONCILE_KEY, is_dossier_merge, pinned
 
     if kill_switch_off is None:
         kill_switch_off = autonomy_mode() == "off"
@@ -2080,7 +2262,14 @@ def sweep_dossier_prs(
         if not is_dossier_merge(d):
             continue
         declined = d.status == DecisionStatus.REJECTED and not _dossier_extra(d).get(CLOSED_KEY)
-        if d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED) and not declined:
+        reconcile = d.status == DecisionStatus.EXECUTED and bool(
+            _dossier_extra(d).get(RECONCILE_KEY)
+        )
+        if (
+            d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED)
+            and not declined
+            and not reconcile
+        ):
             continue
         gh = open_github(d.project)
         if gh is None:
@@ -2094,6 +2283,17 @@ def sweep_dossier_prs(
             )
             continue
         try:
+            if reconcile:
+                out.append(
+                    _reconcile_merged_dossier(
+                        d,
+                        github=gh,
+                        decision_store=decision_store,
+                        dossier_store=dossier_store,
+                        now=now,
+                    )
+                )
+                continue
             if declined:
                 out.append(
                     close_declined_dossier_pr(
@@ -2124,7 +2324,6 @@ def sweep_dossier_prs(
                     continue
                 if d.status == DecisionStatus.PENDING and (pr.merged or pr.state != "open"):
                     # Someone merged or closed it by hand: nothing left to ask.
-                    from minions.dossiers.refresh import DRAFT_ID_KEY
                     from minions.models.dossier import DossierStatus
 
                     if not _terminal_evidence_recorded(
@@ -2154,10 +2353,8 @@ def sweep_dossier_prs(
                         )
                         continue
                     if pr.merged:
-                        _set_draft(
-                            dossier_store,
-                            _dossier_extra(d).get(DRAFT_ID_KEY),
-                            status=DossierStatus.MERGED,
+                        _transition_draft_lifecycle(
+                            d, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
                         )
                     decision_store.update_status(
                         d.id,

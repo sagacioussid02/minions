@@ -7,7 +7,11 @@ counterpart lives in ``store_postgres.py``; pick a backend via
 
 from __future__ import annotations
 
+import fcntl
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,20 @@ class DossierDraftStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """An exclusive lock around a read-modify-write of the file, so a
+        conditional write is one step against any other writer of this
+        store (same pattern as approval/store.py, #808)."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
 
     def _load_all(self) -> dict[str, dict[str, Any]]:
         if not self.path.exists():
@@ -115,6 +133,52 @@ class DossierDraftStore:
         current.pr_title = draft.pr_title
         self.save(current)
         return True
+
+    def transition_lifecycle(
+        self,
+        draft_id: str,
+        *,
+        project: str,
+        pr_number: int | None,
+        pr_url: str | None,
+        gh_pr_state: str,
+        status: DossierStatus,
+        merged_at: datetime | None = None,
+    ) -> bool:
+        """Move a draft's local lifecycle to ``status`` in one conditional
+        write (#534 r5).
+
+        The lifecycle counterpart of the observation CASes: the write
+        lands only when the stored draft still IS the record the caller
+        verified — same project, PR number and (when the ask carries
+        one) PR URL, still holding the durable terminal receipt the
+        transition is based on (``gh_pr_state`` with its observation
+        stamp), and still live (``pr_open``) or already at the target
+        status. Load, check and save happen under the file lock, so a
+        reassignment, a newer receipt, or another path's settle landing
+        between the evidence CAS and this write makes the predicate
+        fail and nothing is written: a newer receipt or an owner
+        decision is never overwritten by a stale lifecycle flip.
+        """
+        if gh_pr_state not in ("merged", "closed"):
+            return False
+        with self._locked():
+            current = self.get(draft_id)
+            if (
+                current is None
+                or current.project != project
+                or current.pr_number != pr_number
+                or (pr_url is not None and current.pr_url != pr_url)
+                or current.gh_pr_state != gh_pr_state
+                or current.last_synced_at is None
+                or current.status not in (DossierStatus.PR_OPEN, status)
+            ):
+                return False
+            update: dict[str, Any] = {"status": status}
+            if merged_at is not None:
+                update["merged_at"] = merged_at
+            self.save(current.model_copy(update=update))
+            return True
 
     def get(self, draft_id: str) -> DossierDraft | None:
         raw = self._load_all().get(draft_id)
