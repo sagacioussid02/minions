@@ -28,7 +28,16 @@ the crew is working:
 - The Decisions page has shown no questions section at all while every
   server-rendered surface showed 33 waiting (Dec 30 RCA, item 6: the
   count is server-side, the list is a client-only fetch that renders
-  nothing while loading and fails whole on one malformed row).
+  nothing while loading and fails whole on one malformed row). The
+  tempting repair — exclude the malformed row from the count — is its
+  own defect: a genuinely waiting item whose display label is malformed
+  is still waiting, and dropping it redefines eligibility to fix a
+  rendering bug.
+- The Decisions surface has also shown a dossier-only state — "1
+  dossier approval" above a global "Nothing waiting on you from the
+  crew" (Dot's Jan 1 UX pass, recorded on #831) — where the approval is
+  a real pending record but is not evidence of an open PR, and the
+  empty-state copy claims a scope it does not have.
 
 In every verified case the underlying stores were consistent. Each
 individual number was defensible; the defect is that two surfaces publish
@@ -43,44 +52,72 @@ figures, generalized to every published count.
 
 ## What changes
 
-- **K0. Inventory first:** every count on every HQ surface, with the code
+- **Inventory first:** every count on every HQ surface, with the code
   path that produces it today. The Dec 30 on-surface RCA and the Dec 29
   inconsistency inventory are the starting draft; each entry is
   re-verified against current main before it is relied on.
-- **K1. A definitional registry:** every published count gets one entry —
+- **A definitional registry:** every published count gets one entry —
   a stable count id, one definition in one sentence, the authoritative
   store and the single query or function that computes it, its unit, its
   window, its scope, its owner surface, and the only label(s) it may be
   published under. Two definitions may coexist only under distinct
   labels. Correct-by-design counts that look inconsistent are recorded
   as such, with the reason.
-- **K2. A canonical counts read model:** each registry count is computed
+- **A canonical counts read model:** each registry count is computed
   by exactly one code path against its authoritative store. Surfaces
   read the canonical value; they do not re-derive it. Derived or
   materialized copies (including Replay's as-of approximations) are
   labelled as derived and carry the snapshot they were taken from.
-- **K3. Snapshot identity on every count response:** every response that
-  carries counts carries the identity of the read that produced them —
-  tenant fingerprint, scope, the database clock at the read, a snapshot
-  id, the deployment and commit, the request id, and the registry
-  version of each count's definition. Two surfaces can then be compared
-  mechanically: same snapshot id means same state, and a disagreement
-  between them is a defect by construction, not a mystery.
-- **K4. A serve-time consistency fence for counts:** a counts response is
-  assembled from the canonical read model in one snapshot. If a
-  surface's own derivation disagrees with the canonical value in the
-  same snapshot, the canonical value is served, the disagreement is
-  recorded in a fence log line, and the response is marked degraded —
-  the disagreeing value is never served silently. If the canonical read
-  itself fails, the count is served as unavailable: never a retained
-  stale payload presented as current, and never a fabricated zero.
-- **K5. An evidence protocol for flip claims:** a claim that some layer
+- **Snapshot identity on every count response:** every response that
+  carries counts carries two distinct identities, never conflated: the
+  **source snapshot identity** of the read that produced them — the
+  canonical tenant, project and repo scope, the source snapshot,
+  watermark or read generation, the explicit window or cutoff, and the
+  registry version — and an **output digest** over the canonical vector
+  actually computed, beside the request id, the deployment and the
+  commit. The source identity names the evidence read; the digest names
+  the answer computed from it. Two surfaces can then be compared
+  mechanically: readings taken from equivalent input evidence whose
+  digests or values differ are a defect by construction, not two
+  states — and the canonical read retains the evidence behind the
+  number (the stable identities of the items counted, and a membership
+  digest) so the count can be independently reconstructed, not merely
+  re-asserted.
+- **A serve-time consistency fence for counts:** a counts response is
+  assembled from the canonical read model in one snapshot, and the
+  fence verifies the **final serialized payload** — the exact bytes,
+  with their provenance — against the canonical snapshot, not merely a
+  helper's return value: serializer, cache, proxy or body drift
+  downstream of the helper is exactly the failure A1 exists for. On a
+  verified local disagreement the canonical value is substituted, the
+  disagreement is recorded in a fence log line, and the response is
+  marked degraded. If the final payload cannot be verified — mismatch
+  or unreadable verification — the affected count is served as
+  unavailable, never as an unverified numeric substitute. If the
+  canonical read itself fails, the count is likewise unavailable: never
+  a retained stale payload presented as current, and never a fabricated
+  zero.
+- **An evidence protocol for flip claims:** a claim that some layer
   invented a count is settled only by four bound artifacts — the raw
   response, the rendered surface as displayed, the correlated serve
   receipt, and the same-snapshot canonical identifiers (tenant, repo or
-  scope, time). Until those four isolate a layer, no layer is blamed.
-  This is Dot's acceptance rule for C2, and A1's capture discipline
-  applied to counts.
+  scope, time). The receipt binds the exact final body hash, so the
+  raw capture and the receipt can be shown to describe the same bytes;
+  evidence that cannot be so bound is unverifiable, not a culprit.
+  Until the four isolate a layer, no layer is blamed. This is Dot's
+  acceptance rule for C2, and A1's capture discipline applied to
+  counts.
+- **Pinned inclusion, identity and windows:** each registry entry
+  pins not just a label but the authoritative inclusion rule behind the
+  count — for PR counts, identity is the normalized repo-plus-number,
+  confirmation rests on evidence whose freshness is itself stated (no
+  access reads as unconfirmed, never as absence), and a merged count
+  rests on the actual merge timestamp, never a sync or event
+  timestamp; a zero is published only when the repo set and time window
+  behind it are complete and verified. Distinctions earlier fixes
+  already landed — confirmed vs listed, the merge-request states, the
+  Sentry inventories, the jobs and event scopes — are preserved as
+  registered distinctions, not flattened in the name of consistency.
 
 ## Not in scope
 

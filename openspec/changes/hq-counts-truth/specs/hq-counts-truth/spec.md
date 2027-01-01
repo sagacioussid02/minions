@@ -2,7 +2,7 @@
 
 ### Requirement: Every published count is registered with one definition
 
-Every count published on any HQ surface SHALL have exactly one entry in the definitional registry, holding a stable count id, one definition in one sentence, the authoritative store and the single computing code path, the unit, the window, the scope, the owner surface, and the labels it may be published under. Two different definitions SHALL NOT be published under one label. Two definitions MAY coexist only under distinct labels. A count with no registry entry SHALL NOT be published.
+Every count published on any HQ surface SHALL have exactly one entry in the definitional registry, holding a stable count id, one definition in one sentence, the authoritative store and the single computing code path, the unit, the window, the scope, the owner surface, the labels it may be published under, and the authoritative inclusion rule: the identity an item is counted under, the freshness any confirming evidence must carry, and the timestamp a window is measured from. Two different definitions SHALL NOT be published under one label. Two definitions MAY coexist only under distinct labels. A count with no registry entry SHALL NOT be published.
 
 #### Scenario: Two predicates under one label
 - **WHEN** a headline counter counts only sync-confirmed PRs while the PR list under the same "Open PRs" label lists every row
@@ -11,6 +11,10 @@ Every count published on any HQ surface SHALL have exactly one entry in the defi
 #### Scenario: An unregistered count appears
 - **WHEN** a surface introduces a count with no registry entry
 - **THEN** the check suite fails and the count is registered and labelled before it is shown
+
+#### Scenario: A distinction an earlier fix landed
+- **WHEN** a migration step would publish confirmed-open and listed-open PRs, or probed and monitored Sentry targets, under one number for consistency
+- **THEN** the distinctions remain registered and labelled as the separate counts they are — consistency is one definition per count, not one count per surface
 
 ### Requirement: Each count has one canonical read model
 
@@ -28,13 +32,49 @@ Each registered count SHALL be computed by exactly one code path against its aut
 - **WHEN** an as-of query approximates what a past moment would have shown
 - **THEN** it publishes as an approximation with its as-of, never as the live registered count
 
+### Requirement: Inclusion, identity and window are pinned per count
+
+Each registered count SHALL be computed under its registry entry's authoritative inclusion rule. A pull request SHALL be identified by its normalized repo-plus-number; the number alone SHALL NOT key any count. Where a count rests on confirmed evidence, the entry SHALL state the confirming evidence and its required freshness; evidence that cannot be read — no access, or an incomplete upstream read — SHALL yield unconfirmed or unavailable, never absence. A merged-in-window count SHALL be measured from each PR's actual merge timestamp, never a sync, ingest or event timestamp. A zero SHALL be published only when the repo set behind the count is complete and the window's reads are verified; over an incomplete repo set or an unverified window the count SHALL be unavailable, not zero. The distinctions earlier fixes landed SHALL be preserved as registered distinctions: confirmed open, listed open, crew-approved, current-head green and pending among merge requests; Activity's raw records against Replay's grouped windows and cap; jobs active against recent history; Sentry probed against monitoring.
+
+#### Scenario: The same PR number in two repos
+- **WHEN** PR #5 is open in two different repos in the count's scope
+- **THEN** the count treats them as two items under their repo-plus-number identities, and no read keyed on the number alone is used
+
+#### Scenario: An incomplete upstream read
+- **WHEN** the GitHub read behind a PR count fails partway or a repo in the scope cannot be accessed
+- **THEN** the affected counts publish as unconfirmed or unavailable — never as a smaller complete count, and never as zero
+
+#### Scenario: A merge counted at its sync time
+- **WHEN** a PR merged before a window opened but was first synced inside the window
+- **THEN** the merged-in-window count does not include it: the window is measured from the actual merge timestamp
+
+#### Scenario: A zero over an unverified window
+- **WHEN** a surface would publish "no merges since" a date while part of the repo set is unreadable
+- **THEN** the count publishes as unavailable, not zero, until the repo set is complete and the window verified
+
 ### Requirement: Every count carries its snapshot identity
 
-Every response carrying one or more registered counts SHALL carry a counts-provenance block with the tenant fingerprint, the canonical scope the counts are bound to, the database clock at the read (`source_at`), a snapshot id computed as a versioned digest over the tenant fingerprint, scope, `source_at`, registry version and the canonical per-count vector, the deployment id, the commit, the request id, and per count its count id and definition registry version. Two readings with the same snapshot id SHALL be treated as readings of the same state.
+Every response carrying one or more registered counts SHALL carry a counts-provenance block holding two distinct identities. The **source snapshot identity** SHALL comprise the tenant fingerprint, the canonical scope the counts are bound to (tenant, project and repo set), the source snapshot, watermark or read generation named by the authoritative store, the database clock at the read (`source_at`), the explicit window or cutoff, the registry version, the deployment id, the commit, and the request id; where counts in one response read different sources, the source identity SHALL be carried per count. The **output digest** SHALL be a versioned digest over the canonical per-count vector actually computed, and SHALL NOT be an input to any comparability claim. Two readings SHALL be treated as readings of the same state only when their source snapshot identities name equivalent input evidence (same scope, source snapshot or watermark, window and registry version), regardless of which count subsets each carries. Readings with equivalent source identity and differing output digests or values SHALL be treated as a serving defect by construction. The canonical read SHALL retain, per count, independently reconstructible evidence: the stable identities of the items counted (for PRs, normalized repo-plus-number with head and status; for questions, row ids with receipt or status), bounded and digest-first with any truncation recorded, and a membership digest over those identities, under the spend fence's redaction and retention discipline and holding no raw tenant ids or secrets.
 
-#### Scenario: Comparing two surfaces
-- **WHEN** two surfaces show different values for the same count id
-- **THEN** their snapshot ids are compared first: equal ids make the disagreement a serving defect by construction; different ids make it two states, not yet a contradiction
+#### Scenario: Same evidence, different answer
+- **WHEN** two readings carry equivalent source snapshot identity and one reports a different value or output digest for a count
+- **THEN** the disagreement is a serving defect by construction — it is never filed as two states
+
+#### Scenario: Different count subsets, same evidence
+- **WHEN** a headline response carries a subset of counts and a list response carries a different subset, both read from the same source snapshot, window and registry version
+- **THEN** the readings are comparable on their shared counts, and the differing subsets are not themselves a contradiction
+
+#### Scenario: Same count, different membership
+- **WHEN** two readings of a count agree on the number but their retained membership digests differ
+- **THEN** they are different claims, not a match: the count is not treated as confirmed until the membership agrees
+
+#### Scenario: The same count across two repos
+- **WHEN** a count is read for each of two repos over the same window and the values happen to be equal
+- **THEN** the scopes in their source identities differ and the readings are never merged or compared as one state
+
+#### Scenario: A stale reading beside a refetch
+- **WHEN** a retained earlier reading is displayed beside a fresh refetch of the same count
+- **THEN** the two are compared only through their source identities: equivalent identity with different values is a defect; different identity is an older state, labelled with its age
 
 #### Scenario: A repo-bound count compared tenant-wide
 - **WHEN** a count bound to one repo is compared against a count bound to the whole tenant
@@ -42,11 +82,19 @@ Every response carrying one or more registered counts SHALL carry a counts-prove
 
 ### Requirement: The counts fence never serves a disagreeing value
 
-A counts response SHALL be assembled from the canonical read model in one snapshot. Where a surface still derives a value of its own, that value SHALL be compared per count id against the canonical value from the same snapshot before serving. On agreement the value SHALL be served with its snapshot identity. On disagreement the canonical value SHALL be served, the response SHALL be marked degraded for that count, and one fence log line SHALL record the surface, the count id, both values and the snapshot id; the disagreeing value SHALL NOT be served. On failure of the canonical read the count SHALL be served as unavailable — never a retained stale value presented as current and never a fabricated zero — and unrelated counts in the same response SHALL keep working.
+A counts response SHALL be assembled from the canonical read model in one snapshot, and the fence SHALL verify the final serialized payload — the exact body to be sent, with its provenance block — against the canonical snapshot, per count id; verifying a helper's return value alone SHALL NOT satisfy the fence. On agreement the payload SHALL be served with its source snapshot identity. On a disagreement that verification locates in a value the canonical read supplies, the canonical value SHALL be substituted in the payload, the response SHALL be marked degraded for that count, and one fence log line SHALL record the surface, the count id, both values and the source snapshot identity; the disagreeing value SHALL NOT be served. Where the final payload cannot be verified against the canonical snapshot — its provenance does not match the read it claims, or the verification itself fails or cannot be performed — the affected count SHALL be served as unavailable and the integrity evidence recorded; an unverified payload SHALL NOT be repaired into a numeric substitute. On failure of the canonical read the count SHALL likewise be served as unavailable — never a retained stale value presented as current and never a fabricated zero — and unrelated counts in the same response SHALL keep working. For a response mixing spend and counts, the spend figures SHALL remain under the spend fence's rules; nothing in this requirement weakens them.
 
 #### Scenario: A surface derivation disagrees
-- **WHEN** a surface's own derivation differs from the canonical value in the same snapshot
+- **WHEN** a surface's own derivation differs from the canonical value in the same snapshot and the final payload verifies with the disagreement located in that value
 - **THEN** the canonical value is served, the response is marked degraded for that count, and the fence log records both values
+
+#### Scenario: The serializer publishes a different number
+- **WHEN** the canonical read and its log record 6 open PRs but the final serialized body carries 21
+- **THEN** the fence catches the payload, not the helper: the verified canonical value is served degraded, or the count is served unavailable — the 21 is never served as true
+
+#### Scenario: Verification cannot be performed
+- **WHEN** the final payload's provenance does not match the canonical read it claims, or the verification step itself fails
+- **THEN** the affected count is served as unavailable with the integrity evidence recorded, and no numeric substitute is served on a guess
 
 #### Scenario: The canonical read fails
 - **WHEN** the authoritative store cannot be read for a count
@@ -54,7 +102,7 @@ A counts response SHALL be assembled from the canonical read model in one snapsh
 
 #### Scenario: A response mixing two snapshots
 - **WHEN** parts of one response would be read at different moments (a server-rendered strip and a client poll of the same counts)
-- **THEN** the response is assembled from one snapshot, and refresh polls carry and compare snapshot ids rather than silently replacing parts
+- **THEN** the response is assembled from one snapshot, and refresh polls carry and compare source snapshot identities rather than silently replacing parts
 
 ### Requirement: Correct-by-design counts publish their definitions
 
@@ -72,9 +120,13 @@ A registered count whose definition makes it look inconsistent with another publ
 - **WHEN** seats active in five minutes, people present, and registered profiles are all displayed
 - **THEN** each publishes under its own label with its window stated, and none is presented as an unqualified crew total
 
+#### Scenario: A dossier-only Decisions state
+- **WHEN** the Decisions surface holds one pending dossier approval and no waiting sprint or work items
+- **THEN** the dossier approval is presented in its own scope as the pending record it is, the sprint/work empty state is stated only for sprint/work, and no global "nothing waiting" line claims the whole surface; the dossier record is never presented as, or counted as, evidence of an open PR
+
 ### Requirement: A flip claim needs the four bound artifacts
 
-A claim that a layer invented, dropped or altered a count SHALL be settled only from four artifacts captured together and bound to each other: the raw response (bytes, sha256, headers, fetch path, under the spend fence's capture discipline); the rendered surface as displayed, with its label; the correlated serve receipt for the same request id; and the same-snapshot canonical identifiers (tenant fingerprint, exact repo or scope, `source_at`, snapshot id, and the registry version of each disputed count's definition). A comparison SHALL report match, diverged (artifacts complete and bound, a value differs), or unverifiable (any artifact missing or snapshots not comparable). No layer SHALL be blamed — in a report, an issue, or a repair — until the four artifacts isolate it. A claim filed without them SHALL be recorded as an observation, labelled as such.
+A claim that a layer invented, dropped or altered a count SHALL be settled only from four artifacts captured together and bound to each other: the raw response (bytes, sha256, headers, fetch path, under the spend fence's capture discipline); the rendered surface as displayed, with its label; the correlated serve receipt for the same request id; and the same-snapshot canonical identifiers (tenant fingerprint, exact repo or scope, source snapshot identity, and the registry version of each disputed count's definition). The counts serve receipt SHALL bind the sha256 of the exact final body, the path, the request id and deployment, the status and content type, the scope and registry version, the source snapshot identity, and the canonical evidence digest, logged under the spend fence's redaction and retention discipline with no raw tenant ids or secrets. The raw capture and the receipt SHALL be treated as describing the same response only when the capture's body hash equals the receipt's bound body hash, and the rendered surface SHALL be treated as correlated only when its displayed provenance matches that receipt. A comparison SHALL report match, diverged (artifacts complete and bound, a value differs), or unverifiable (any artifact missing, unbound, or snapshots not comparable). No layer SHALL be blamed — in a report, an issue, or a repair — until the four artifacts isolate it. A claim filed without them SHALL be recorded as an observation, labelled as such.
 
 #### Scenario: A count flips between two watches
 - **WHEN** two watches report different values for one count id and either capture lacks raw bytes, the rendered surface, the serve receipt, or the snapshot identifiers
@@ -88,13 +140,37 @@ A claim that a layer invented, dropped or altered a count SHALL be settled only 
 - **WHEN** no receipt exists for a request because retention lapsed, the log write failed, or the build is uninstrumented
 - **THEN** the comparison reports unverifiable, never that the response was not served by this deployment
 
+#### Scenario: Evidence that cannot be bound to the same bytes
+- **WHEN** a rendered capture's body hash does not equal any serve receipt's bound body hash, or the displayed provenance matches no receipt
+- **THEN** the comparison reports unverifiable — the unbound evidence is not promoted to a culprit
+
+#### Scenario: Canonical 6 against a served 21
+- **WHEN** on identical evidence the canonical read is 6 open PRs, a served response carries 21, and the rendered list and the raw receipt are bound by body hash
+- **THEN** the comparison reports diverged for that count, and no layer beyond the serving step the receipt identifies is named
+
+#### Scenario: A claimed two merges against a verified zero
+- **WHEN** a surface claims 2 merges in a window whose canonical read — over a complete repo set, measured from actual merge timestamps — verifies zero, with the rendered card and raw receipt bound
+- **THEN** the comparison reports diverged; had the repo set been incomplete or the window unverified, the canonical side would have published unavailable, not zero, and the claim would report unverifiable
+
 ### Requirement: A count and the list it counts are one read
 
-Where a registered count counts a list the owner can open, the count and the list's first page SHALL come from the same canonical read in the same snapshot, and the list SHALL be rendered server-side first with client polling as refresh only. A malformed row SHALL degrade to a marked row in the list and SHALL be excluded from the count by the count's own predicate; it SHALL NOT blank the list, fail the whole response, or leave the count counting rows the list cannot show.
+Where a registered count counts a list the owner can open, the count and the list's first page SHALL come from the same canonical read in the same snapshot, and the list SHALL be rendered server-side first with client polling as refresh only. Eligibility for the count SHALL be decided by the count's registered predicate, never by the list's display schema. A row whose display fields are malformed but whose membership the predicate establishes SHALL remain in the count and SHALL appear in the list as a marked safe row, with the malformed part withheld. Where a row's membership or identity itself cannot be established, the surface SHALL be explicitly partial: the known count SHALL be published as the known count, the unreadable item(s) SHALL be shown as unknown, no falsely complete total SHALL be published, and no item SHALL be rendered as a target or offered an action on unverified identity. A paginated continuation SHALL be bound to the source snapshot identity of the read that produced the first page. Refresh and push updates SHALL dedupe stably by item identity; a response carrying an older source snapshot identity SHALL NOT overwrite a newer one, and a single rendered list SHALL NOT mix a count and rows from different generations.
 
 #### Scenario: One malformed question row
-- **WHEN** one waiting-question row fails validation while 33 valid rows stand
-- **THEN** the Decisions list renders the 33 with the malformed row marked, and the waiting count agrees with the list it counts
+- **WHEN** one genuinely waiting question row has a malformed display label while 33 valid rows stand
+- **THEN** the waiting count reads 34, the Decisions list renders all 34 with the malformed row marked and its label withheld — the row is never dropped to make the count agree with the rendering
+
+#### Scenario: A row whose membership cannot be established
+- **WHEN** a row's identity or membership is unreadable, so the read cannot establish that it is a waiting item or which item it is
+- **THEN** the surface shows the known count as known and the item as unknown, publishes no complete total, and offers no rendering as a target and no action on the unverified item
+
+#### Scenario: A late refresh from an older snapshot
+- **WHEN** a poll or push response carrying an older source snapshot identity arrives after the surface has moved to a newer one
+- **THEN** the older response does not overwrite the newer state, and count and list remain from one generation
+
+#### Scenario: A paginated continuation
+- **WHEN** the owner pages beyond the first page of a counted list
+- **THEN** the continuation is read from the same source snapshot as the first page, or the list restarts at a newer snapshot whole — pages from two snapshots are never appended together
 
 #### Scenario: The list is still loading
 - **WHEN** a page's client refresh has not yet returned
