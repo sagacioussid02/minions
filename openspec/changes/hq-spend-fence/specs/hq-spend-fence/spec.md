@@ -60,7 +60,7 @@ Before serving any successful numeric spend or cap response, including all-zero,
 
 ### Requirement: The response carries verifiable evidence
 
-The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match only when a comparable original snapshot is established and the observed rendered or captured spend and cap figures, the attached evidence vector and digest, and the reconstructed ledger all agree per identity; mismatch (naming buckets); stale only when a comparable original snapshot is established, the observed figures and evidence agree with that reconstructed original snapshot per identity, and the only difference from the current ledger is a causally identified, non-backdated append; or unverifiable otherwise, including any backdated insert, and SHALL NOT report match or mismatch from a matching count and timestamp alone. Mismatch SHALL require an established comparable original snapshot, otherwise the result is unverifiable; an append not causally identified SHALL be unverifiable. A per-identity disagreement with the reconstructed original snapshot SHALL be reported as mismatch and SHALL take precedence over any later append. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
+The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match only when a comparable original snapshot is established and the observed rendered or captured spend and cap figures, the attached evidence vector and digest, and the reconstructed ledger all agree per identity; mismatch (naming buckets); stale only when a comparable original snapshot is established, the observed figures and evidence agree with that reconstructed original snapshot per identity, and the only difference from the current ledger is a causally identified, non-backdated append; or unverifiable otherwise, including any backdated insert, and SHALL NOT report match or mismatch from a matching count and timestamp alone. Mismatch SHALL require an established comparable original snapshot, otherwise the result is unverifiable; an append not causally identified SHALL be unverifiable. A per-identity disagreement with the reconstructed original snapshot SHALL be reported as mismatch and SHALL take precedence over a later causally identified, non-backdated append; an unidentified or backdated append SHALL keep the result unverifiable, because the original set cannot then be rebuilt with confidence. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
 
 #### Scenario: The captured swapped split
 - **WHEN** a body has correct totals, row count and provenance but the Dec 31 per-project split, and a comparable original snapshot is established
@@ -72,12 +72,20 @@ The response SHALL carry, from the same SQL snapshot as its figures, the canonic
 - **THEN** the digest differs and the verifier reports mismatch
 
 #### Scenario: A causally identified append
-- **WHEN** a comparable original snapshot is established, the observed figures agree with it per identity, and a row with a causal identity later than the serve, and not backdated, is added between the serve and the verify
+- **WHEN** a comparable original snapshot is established, the observed figures and the attached evidence vector and digest agree with it per identity, and the only ledger difference since the serve is a row with a causal identity later than the serve, not backdated
 - **THEN** the verifier reports stale with the added rows, not mismatch
 
+#### Scenario: Correct figures beside wrong evidence, then an append
+- **WHEN** a comparable original snapshot is established, the observed figures agree with it but the attached evidence vector or digest does not, and a causally identified, non-backdated row is later appended
+- **THEN** the verifier reports mismatch, not stale
+
 #### Scenario: Already-wrong figures followed by an append
-- **WHEN** the observed figures disagree per identity with the reconstructed original snapshot, and a causally identified, non-backdated row is later appended
+- **WHEN** a comparable original snapshot is established, the observed figures disagree with it per identity, and a causally identified, non-backdated row is later appended
 - **THEN** the verifier reports mismatch naming the buckets, not stale
+
+#### Scenario: Already-wrong figures followed by an unidentified or backdated append
+- **WHEN** the observed figures disagree with what the ledger shows, and a row whose causal order cannot be established, or a backdated row, is added between the serve and the verify
+- **THEN** the verifier reports unverifiable, not mismatch, because the original set cannot be rebuilt with confidence
 
 #### Scenario: An append that is not causally identified
 - **WHEN** a row is added between the serve and the verify and its causal order relative to the serve cannot be established

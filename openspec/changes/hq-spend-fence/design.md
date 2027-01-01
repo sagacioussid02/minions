@@ -124,9 +124,10 @@ the vector and digest and reports one of:
   observed figures and evidence agree with that reconstructed original
   snapshot per identity, and the only difference from the current ledger is
   an append that is causally identified and not backdated, with the added rows
-  named. This is the one stale branch. Figures that already disagreed with
-  the original snapshot are `mismatch`, and that takes precedence over any
-  later append.
+  named. This is the one stale branch. Figures or evidence that already
+  disagreed with the original snapshot are `mismatch`, and that takes
+  precedence over a later causally identified, non-backdated append. An
+  unidentified or backdated append still makes the result `unverifiable`.
 - `unverifiable`: the exact historical set can't be rebuilt. This covers any
   append that isn't causally identified, every backdated insert (whether or
   not it changes the count), and a changed estimate, correction, row or budget
