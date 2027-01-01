@@ -706,14 +706,40 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
   `) as SandboxSpend;
 }
 
-/** The tenant's agent-chat spend today. */
-export async function agentChatSpendToday(tid: string): Promise<number> {
+/**
+ * Validate an admission aggregate row. Unlike the display helper `num`
+ * (absent/nonfinite reads as 0 for reporting), admission must never treat
+ * an unknown total as $0: cost_log.cost_usd is unconstrained DOUBLE
+ * PRECISION, so one NaN/±Infinity row makes SUM return a nonfinite total
+ * without any query error. A missing row or a nonfinite total throws —
+ * the caller fails closed. A genuine SQL COALESCE zero and finite signed
+ * corrections pass through at face value (#166).
+ */
+function admissionTotal(rows: Array<{ total: unknown }>, scope: string): number {
+  const row = rows[0];
+  if (!row || row.total === null || row.total === undefined) {
+    throw new Error(`agent-chat ${scope} spend unavailable: no aggregate row`);
+  }
+  const total = Number(row.total);
+  if (!Number.isFinite(total)) {
+    throw new Error(`agent-chat ${scope} spend unavailable: nonfinite aggregate`);
+  }
+  return total;
+}
+
+/**
+ * The tenant's agent-chat spend today. `asOf` pins the admission window:
+ * the chat route captures one instant per admission and passes it to both
+ * spend reads, so the tenant and global checks can never straddle UTC
+ * midnight into different days (#166).
+ */
+export async function agentChatSpendToday(tid: string, asOf?: Date): Promise<number> {
   const s = sql();
   // Canonical ledger bounds (spendWindowBounds): the day is the UTC
   // calendar day, computed in JS and bound as a parameter — never
   // DATE_TRUNC on NOW(), which follows the database session timezone
   // and can shift the window by hours (#166).
-  const { dayStart } = spendWindowBounds(new Date());
+  const { dayStart } = spendWindowBounds(asOf ?? new Date());
   const rows = (await s`
     SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
     FROM cost_log
@@ -721,21 +747,21 @@ export async function agentChatSpendToday(tid: string): Promise<number> {
       AND tenant_id = ${tid}
       AND payload->>'surface' = 'agent_chat'
   `) as Array<{ total: number }>;
-  return num(rows[0]?.total);
+  return admissionTotal(rows, "tenant");
 }
 
 /** Agent-chat spend today across every tenant, for the global cap. */
-export async function agentChatSpendTodayAllTenants(): Promise<number> {
+export async function agentChatSpendTodayAllTenants(asOf?: Date): Promise<number> {
   const s = sql();
   // tenant-scoping: allow-global — the global cap must sum every tenant.
-  const { dayStart } = spendWindowBounds(new Date());
+  const { dayStart } = spendWindowBounds(asOf ?? new Date());
   const rows = (await s`
     SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
     FROM cost_log
     WHERE ts >= ${dayStart.toISOString()}::timestamptz
       AND payload->>'surface' = 'agent_chat'
   `) as Array<{ total: number }>;
-  return num(rows[0]?.total);
+  return admissionTotal(rows, "global");
 }
 
 const iso = (v: unknown): string | null => {

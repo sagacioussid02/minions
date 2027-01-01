@@ -83,8 +83,26 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
     );
   }
 
+  // One UTC window for the whole admission (#166): capture the instant
+  // once and pass it to both spend reads, so the tenant and global checks
+  // can't straddle midnight into different days.
+  const admissionAsOf = new Date();
   const cap = tenantDailyCap(tenant);
-  const spentToday = await agentChatSpendTodayUsd();
+  const spentToday = await agentChatSpendTodayUsd(admissionAsOf);
+  // A nonfinite spend means today's total is UNKNOWN (the ledger read
+  // failed, or its aggregate was missing/nonfinite) — not that a cap was
+  // reached. Answer a distinct 503 with no invented spend figure, before
+  // any thread mutation or provider dispatch, so the operator learns the
+  // ledger is unavailable instead of waiting for a midnight reset (#166).
+  if (!Number.isFinite(spentToday)) {
+    return NextResponse.json(
+      {
+        error:
+          "agent chat is temporarily unavailable: today's spend could not be verified. Try again shortly.",
+      },
+      { status: 503, headers: { "Retry-After": "30" } },
+    );
+  }
   if (spentToday >= cap) {
     return NextResponse.json(
       {
@@ -97,7 +115,16 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
   }
 
   const globalCap = globalDailyBudgetCap();
-  const globalSpent = await agentChatSpendTodayAllTenantsUsd();
+  const globalSpent = await agentChatSpendTodayAllTenantsUsd(admissionAsOf);
+  if (!Number.isFinite(globalSpent)) {
+    return NextResponse.json(
+      {
+        error:
+          "agent chat is temporarily unavailable: the service-wide spend could not be verified. Try again shortly.",
+      },
+      { status: 503, headers: { "Retry-After": "30" } },
+    );
+  }
   if (globalSpent >= globalCap) {
     return NextResponse.json(
       {
