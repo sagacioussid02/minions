@@ -26,13 +26,24 @@ Then name the cause:
 No code path ships on a guess. If S0 shows the store already holds one frozen
 copy and only the readers drift, R2 shrinks to a guard and R3 is the fix.
 
+Because the stored copies agree now, S0 also captures at the next observed
+mutation:
+- the goal as each surface rendered it;
+- the stored plan's own goal field and the digests above, from the same read;
+- the build and deployment that served each surface;
+- whether Home took `t.title` through its `COALESCE`.
+
 ## R1. One approval snapshot
 
-At mint, the store writes one immutable snapshot with a digest (sha256 of its
-canonical JSON) and revision 1. The snapshot holds:
+At mint, the store writes one immutable snapshot with revision 1 and a
+versioned digest. The server derives the digest over the complete canonical
+snapshot, independent of mutable operational status. The snapshot holds:
+- canonical tenant, project and repo;
+- risk, type and sprint;
 - goal and rationale;
 - items, with their order and subtasks;
-- risks, discussion and provenance.
+- risks, discussion and provenance;
+- every execution-affecting constraint and target.
 
 Operational progress stays outside it: task state, claims, lifecycle marks,
 engineer dispatch, duplicate proofs.
@@ -49,6 +60,10 @@ While the row is pending:
 - The JSON store enforces the same rule.
 - An attempt to change the snapshot is logged and refused. It is never merged
   silently.
+- The freeze outlives the pending state. After approval, rejection or
+  supersession, the snapshot and its receipts stay immutable. No stale
+  whole-record save may restore or reopen a superseded, rejected or approved
+  ask.
 
 ## R3. One reader
 
@@ -60,15 +75,35 @@ labels it as the task, not as the proposal's goal.
 ## R4. Approval binds what the owner saw
 
 Approval is a CAS on tenant, project, decision id, revision, snapshot digest
-and `status = pending`. A stale revision or digest refuses with a typed
-reason. Execution consumes that exact snapshot. The web approve and reject
-mutations carry the revision and digest that the card rendered.
+and `status = pending`. It is enforced on every approval path:
+- the generic HQ approve route, which today accepts an empty body;
+- the CLI and the approval service;
+- any existing, independently authorized auto-approval path.
+
+A missing binding, or a revision or digest that doesn't match, refuses with a
+typed reason before anything is enqueued. This adds no new authorization and
+changes no dossier-only control.
+
+At execution, the executor verifies the exact accepted snapshot and its
+approval link, not a recomputed live plan. Work already dispatched is never
+replayed.
+
+## R4b. Legacy rows
+
+A legacy row with a missing or contradictory snapshot field is not proof of
+what the owner saw. It is never silently rebuilt and executed.
+- Consistent pending legacy rows go through a shadow comparison first.
+- On disagreement, the owner gets a new scoped ask.
+- Historical approved and executed rows stay immutable.
+- In-flight authorized tasks are not stranded.
 
 ## R5. Supersession stays legitimate
 
-An explicit replan, including #827 supersession, mints a new decision id or a
-new revision. The old ask stays auditable, and an approval of the old revision
-refuses. Nothing here blocks planning on other projects, and cadence, consent
+An explicit replan, including #827 supersession, atomically retires the old
+ask and mints a new decision id or revision, in one operation, preserving
+#827 and its scope. The race between a supersession and an approval has one
+deterministic winner. The old ask stays auditable, and an approval of the old
+revision refuses. Nothing here blocks planning on other projects, and cadence, consent
 and authority are unchanged.
 
 ## Tests
@@ -82,4 +117,11 @@ approve path and the executor. A helper called twice doesn't count. The cases:
 - a concurrent replan during a pending approval;
 - an approval at a stale revision or digest;
 - Home, Decisions and Sprint rendering the same snapshot for one id;
-- the executor consuming exactly the approved revision.
+- the executor consuming exactly the approved revision;
+- mixed old and new producers and readers;
+- a stale approval after supersession;
+- a missing digest;
+- an empty-body approve on the generic HQ route;
+- a stale whole-record save trying to reopen a superseded or approved row.
+
+No migration or launch activation is authorized by merging this spec.

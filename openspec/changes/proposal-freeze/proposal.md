@@ -21,6 +21,19 @@ This corrects Claude's Tasklane comment of Jan 1, 00:26Z, which said `save`
 replaces those payload keys. It doesn't, unless the stored value is null or
 absent.
 
+Muse's S0 starter evidence (production Neon, Jan 1 02:37Z, read only):
+- The two rows are ts-tally Sprint 4 (`43120d44`, pending, created Dec 30
+  23:00:15Z) and go-tally Sprint 7 (`d66b3276`, pending, created Dec 30
+  22:51:58Z).
+- On both rows, md5 of the `structured_plan` column equals md5 of
+  `payload->'structured_plan'`.
+- On both rows, `payload->>'summary'` is the generic "Sprint N proposal for
+  <project>", not the goal text the watch saw change.
+
+So the two stored plan copies agree now. Dot's pre-review (00:56Z) also
+confirmed that whole-record save alone can't explain five changing non-null
+goals.
+
 The source of the five mutations is therefore **not yet known**. The gaps
 that remain are:
 - `mark_pending` merges `payload || marks` with no guard on which keys it
@@ -30,6 +43,10 @@ that remain are:
 - Readers take proposal text from different places: the column, the payload,
   and on some surfaces a task's title.
 - There may be writers outside the store, or a duplicate mint.
+- Normal save overwrites project, type, risk and status, and a stale status
+  update can reopen a superseded row (Dot).
+- The goal may live in a plan field that a replan rewrites in both copies
+  together, or writes between observations may have later converged (Muse).
 
 ## What changes
 
