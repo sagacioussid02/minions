@@ -5,11 +5,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   absorb,
   blocksWords,
+  draftFor,
   effectiveHidden,
   freshState,
   isMergePrompt,
   kindsToRead,
   MAX_STALLS,
+  type AnswerDrafts,
   type OverlayState,
   pageRequest,
   positionWords,
@@ -20,6 +22,8 @@ import {
   topToShow,
   type WaitingLoad,
   type WaitingQuestion,
+  withDraft,
+  withoutDraft,
 } from "@/lib/question-overlay";
 import { formatLocalDate } from "@/lib/time-format";
 
@@ -72,7 +76,11 @@ export function QuestionOverlay() {
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
   const [ready, setReady] = useState(false);
-  const [draft, setDraft] = useState("");
+  // One draft per question (#833 r5): the automatic refresh can put a
+  // different question on this card at any focus or tick, so the text is
+  // keyed to the question it was typed on and only ever renders, submits
+  // or clears for that question (lib/question-overlay: draftFor & co).
+  const [drafts, setDrafts] = useState<AnswerDrafts>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -213,7 +221,7 @@ export function QuestionOverlay() {
         ...hiddenRef.current.filter((e) => e.id !== id),
         { id, until: Date.now() + SNOOZE_MS },
       ]);
-      setDraft("");
+      setDrafts((cur) => withoutDraft(cur, id));
       setError(null);
       void (async () => {
         try {
@@ -249,7 +257,10 @@ export function QuestionOverlay() {
           body: JSON.stringify({ question_id: q.id, answer: text }),
         });
         if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "failed");
-        setDraft("");
+        // Clear only this question's draft: a slow answer can land after
+        // the refresh has put another question — with its own draft typed
+        // in the meantime — on the card (#833 r5).
+        setDrafts((cur) => withoutDraft(cur, q.id));
         // Read the counts and rows again from the start rather than guess them.
         setState((cur) => freshState(cur));
       } catch (e) {
@@ -289,6 +300,9 @@ export function QuestionOverlay() {
     );
   }
   const clock = deadline(q);
+  // The text on this card is the displayed question's own draft — never
+  // another question's, whatever the last refresh put on top (#833 r5).
+  const draft = draftFor(drafts, q.id);
   return (
     <aside
       aria-label="A question for you"
@@ -308,7 +322,7 @@ export function QuestionOverlay() {
       <textarea
         aria-label="Your answer"
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => setDrafts((cur) => withDraft(cur, q.id, e.target.value))}
         rows={2}
         maxLength={2000}
         className="mt-3 w-full rounded-md border border-[var(--line)] bg-transparent p-2 text-sm text-[var(--text-primary)]"

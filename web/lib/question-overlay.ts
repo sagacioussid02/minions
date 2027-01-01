@@ -184,6 +184,36 @@ export function snoozeWatchActive(counts: QuestionsWaiting | null | undefined, l
   return localHidden > 0 || counts?.nextSnooze != null;
 }
 
+/**
+ * Answer drafts, one per question (#833 r5). The overlay's automatic
+ * refresh (r4) can put a different question on the card while text sits
+ * unsubmitted, so a draft keyed to nothing would render under the new
+ * question and submit TO it — and an answer landing late would clear
+ * whatever text the card now holds. A draft therefore belongs to the
+ * exact question it was typed on: the row carries no revision, so the
+ * question id is the whole key. Only that question's card renders it,
+ * enables Answer for it, or clears it.
+ */
+export type AnswerDrafts = Record<string, string>;
+
+/** The draft belonging to one question; every other question's is "". */
+export function draftFor(drafts: AnswerDrafts, id: string): string {
+  return drafts[id] ?? "";
+}
+
+/** Record text against the question it was typed on, and no other. */
+export function withDraft(drafts: AnswerDrafts, id: string, text: string): AnswerDrafts {
+  return { ...drafts, [id]: text };
+}
+
+/** Drop one question's draft — its answer landed, or it was put away. */
+export function withoutDraft(drafts: AnswerDrafts, id: string): AnswerDrafts {
+  if (!(id in drafts)) return drafts;
+  const next = { ...drafts };
+  delete next[id];
+  return next;
+}
+
 import { byPriority, type QuestionsWaiting, type WaitingKind, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
