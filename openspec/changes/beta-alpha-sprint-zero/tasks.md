@@ -131,9 +131,22 @@ they are except where a task says otherwise.
   durable step: an outbox row with a unique (tenant_id, project_id,
   generation, phase) key — two generation-1 projects on one tenant
   must never collide — retried after a crash, firing exactly once.
-  An unrelated owner hold does not stop the trigger and still gates
-  its own item. Medium risk: touches the boundary between the startup
-  gate and planning.
+  The same durable step advances the project's sprint counter past 0
+  exactly once, where the counter has not yet minted a regular
+  sprint: the counter's first `bump()` returns 0 in both shipped
+  stores (`src/minions/sprints/store.py`, `store_postgres.py`), so
+  without the advance the first regular sprint after `done` would be
+  minted "Sprint 0", colliding with this phase's name; with it, the
+  first regular sprint is Sprint 1. The advance is recorded with the
+  close, so a crash-and-retry of the close step advances exactly
+  once, never twice; a counter that has already minted regular
+  sprints is left alone, and legacy numbering is untouched (a legacy
+  project's first sprint stays 0). The counter is keyed by project
+  name only in both stores — pre-existing; this task does **not**
+  re-key it (its own issue), and no text or test here may imply
+  tenant keying for it. An unrelated owner hold does not stop the
+  trigger and still gates its own item. Medium risk: touches the
+  boundary between the startup gate and planning.
 - [ ] **9. Pause/resume surface.** Show Sprint 0 state (phase,
   scorecard, contests, disposition) where the owner already works,
   with pause and resume acting on the same operation. Pause drives
@@ -198,7 +211,11 @@ its own item; Alpha closing `blocked` triggers no planning; a crash
 between close and trigger yields exactly one Sprint 1 planning after
 restart; two projects on one tenant, both generation 1, each close
 and receive exactly one Sprint 1 trigger, neither consuming the
-other's; an acceptance transition naming a superseded package
+other's; an enrolled project with no prior regular sprint mints its
+first regular sprint as Sprint 1, never Sprint 0, and a close step
+retried after a crash between the counter advance and the trigger
+advances the counter past 0 exactly once, not twice, while a legacy
+project's first sprint stays number 0; an acceptance transition naming a superseded package
 revision is refused and the superseded revision still reads; a
 project with merge authority but no scope approval opens no PR and
 the authorized class reads unavailable for opening; a test-only or

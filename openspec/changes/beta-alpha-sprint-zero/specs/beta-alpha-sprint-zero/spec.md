@@ -4,10 +4,16 @@
 
 ### Requirement: Sprint 0 precedes regular sprints for enrolled projects
 For a project whose `startup_mode` is `beta`, no normal sprint SHALL be
-planned, and no cadence action (`weekly_planning`, `scrum`,
-`goal_meeting`, `direction`) SHALL be authorized, until its
-`StartupRecord` reaches phase `done`. Safety actions and merge
-observation are not cadence actions and SHALL continue throughout
+planned, and no cadence action SHALL be authorized, until its
+`StartupRecord` reaches phase `done`. The cadence actions are the
+full set the shipped gate defines (`CADENCE` in
+`src/minions/startup/authorize.py`): `weekly_planning`, `scrum`,
+`goal_meeting`, `direction`, `initiative`, `judgment_dispatch`,
+`war_room_replan` and `decision_filing` — eight actions, not a subset.
+The execution actions `execute_approved` and `merge_mutation` are not
+cadence actions, but the gate holds them alongside the cadence set
+until `done` and they SHALL be held the same way. Safety actions and
+merge observation are not cadence actions and SHALL continue throughout
 Sprint 0. A legacy project SHALL be unaffected and SHALL run exactly
 as before this change.
 
@@ -351,6 +357,45 @@ the hold continues to gate only the item it names.
   covers its reasons, but no owner acceptance is recorded
 - **THEN** no Sprint 1 planning is triggered; the close waits for the
   owner's acceptance
+
+### Requirement: The first regular sprint after Sprint 0 is Sprint 1, never Sprint 0
+The shipped sprint counter (`src/minions/sprints/store.py` and
+`store_postgres.py`) returns 0 on its first `bump()` for a project, so
+every legacy project's first regular sprint is number 0 today — and,
+unfixed, an enrolled project's first regular sprint after Sprint 0
+would also be minted as 0, colliding with the Sprint 0 label this
+change gives Beta/Alpha. The durable close step of the exit
+requirement above SHALL therefore advance the project's counter past
+0 exactly once, as part of that same step, for a project whose counter
+has not yet minted a regular sprint, so the first regular sprint
+planned after `done` is number 1. The advance SHALL be idempotent
+under the close step's retry semantics: it is recorded with the close,
+and a retry of the close step SHALL NOT advance the counter a second
+time. A project whose counter has already minted regular sprints
+SHALL be left exactly as it is, and a legacy project SHALL be
+unaffected — its first sprint remains number 0, as today. The counter
+is keyed by project name only, not by tenant, in both shipped stores;
+that keying is pre-existing, is NOT changed by this change, and SHALL
+NOT be read as something this spec fixes or relies on being
+tenant-scoped.
+
+#### Scenario: An enrolled project's first regular sprint
+- **WHEN** an enrolled project with no prior regular sprint closes
+  Sprint 0 and its first regular planning runs
+- **THEN** the sprint is minted as Sprint 1, never Sprint 0
+
+#### Scenario: The close step is retried after a crash
+- **WHEN** the close step advances the counter and the process dies
+  before the planning trigger is acknowledged, and the close step is
+  retried on restart
+- **THEN** the counter has advanced past 0 exactly once — not twice —
+  exactly one Sprint 1 planning is triggered, and the first regular
+  sprint is number 1
+
+#### Scenario: A legacy project's numbering is unchanged
+- **WHEN** a legacy project that has never been enrolled plans its
+  first regular sprint
+- **THEN** the sprint is number 0, exactly as before this change
 
 ### Requirement: Pause and resume change nothing else
 Pausing a Sprint 0 operation SHALL drive it to the stopped state the

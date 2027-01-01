@@ -24,6 +24,14 @@ deliverable is missing:
 - Alpha does not exist. `src/minions/startup/fake_alpha.py` is a test-only
   consumer whose receipts every store refuses outside test enrollment. The
   `alpha_*` actions are defined in the gate and nothing performs them.
+- The sprint counter (`src/minions/sprints/store.py`,
+  `store_postgres.py`) returns 0 on its first bump for a project, so
+  every legacy project's first sprint is number 0 — and an enrolled
+  project's first regular sprint would be minted "Sprint 0" too,
+  colliding with this phase's name, unless the close step advances
+  the counter past 0 (item 5). The counter is keyed by project name
+  only, not tenant; that is pre-existing and explicitly out of this
+  change's scope.
 - There is no discovery package: no single artifact a owner can read that
   says what was verified, how, and what is still unknown. The charter,
   the baseline, the #753 intelligence facts and the onboarding dossier each
@@ -102,7 +110,13 @@ deliverable is missing:
   owner merge or authorization hold is the owner's to lift. A hold
   gates the item it names, never the planning trigger. Close and
   trigger are one durable step, so a crash can neither strand nor
-  duplicate the trigger.
+  duplicate the trigger. That same close step advances the project's
+  sprint counter past 0 exactly once: the counter's first bump
+  returns 0 today (which is why every legacy project's first sprint
+  is number 0, unchanged), so without the advance an enrolled
+  project's first regular sprint would be minted "Sprint 0" and
+  collide with this phase's name — with it, the first regular sprint
+  is Sprint 1, and a retried close never advances twice.
 6. **Pause and resume are the same operation.** Pausing drives the
   operation to the real stopped state `reopen()` accepts — merely not
   running is not paused — and a paused Sprint 0 resumes its existing
@@ -150,6 +164,10 @@ deliverable is missing:
   additive change.
 - Caps, cadence, consent and tenant settings do not change. Alpha's
   authorized demonstration uses only consent a project already carries.
+- The sprint counter's name-only keying (project name, no tenant) is
+  pre-existing and is not fixed, re-keyed or widened by this change;
+  it belongs in its own issue. This change only advances an enrolled
+  project's counter past 0 at close, within that existing keying.
 
 ## Open questions for the owner
 

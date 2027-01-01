@@ -8,7 +8,8 @@ Read against main `0f99e40b`.
 |---|---|---|
 | `src/minions/startup/identity.py` — `ProjectRef`, `startup_mode` (`legacy`/`beta`), generation | Exists. Enrollment OFF unless `MINIONS_BETA_ENROLLMENT=on`; nothing sets `startup_mode=beta` | Enrollment wiring is task 1, activation stays [OWNER] |
 | `src/minions/startup/model.py` — `StartupRecord` (phase `beta`/`alpha`/`done`), `StartupOperation` (claim, lease, one committed outcome) | Exists (migrations 0063/0064) | The record **is** the Sprint 0 record; no new record type |
-| `src/minions/startup/authorize.py` + `gate.py` — action-aware Allow/Hold/Legacy, cadence holds, `alpha_*` actions, `AlphaDisposition` | Exists | Kept. The no-sprint-before-done rule is stated against these actions |
+| `src/minions/startup/authorize.py` + `gate.py` — action-aware Allow/Hold/Legacy, cadence holds, `alpha_*` actions, `AlphaDisposition` | Exists. `CADENCE` holds **eight** actions: `weekly_planning`, `scrum`, `goal_meeting`, `direction`, `initiative`, `judgment_dispatch`, `war_room_replan`, `decision_filing`; the execution actions `execute_approved` / `merge_mutation` are held alongside them in Beta/Alpha | Kept. The no-sprint-before-done rule is stated against the full cadence set plus those execution actions |
+| `src/minions/sprints/store.py` + `store_postgres.py` — the per-project sprint counter `weekly_planning` bumps (`counter.bump(manifest.name)`) | Exists: the first `bump()` for a project returns **0**, so every legacy project's first sprint is number 0. Keyed by project name only, not tenant, in both stores | The close step advances an enrolled project's counter past 0 exactly once (see "Exit into Sprint 1"); legacy numbering untouched. The name-only keying is pre-existing, is **not** re-keyed here, and belongs in its own issue |
 | `src/minions/startup/transitions.py` — Beta outcome table, reopen triggers | Exists | Kept; the outcome table is not extended |
 | `src/minions/startup/store.py` — `FINAL_OUTCOMES`, `reopen()` | Exists: `verified`/`partial` commit once; `reopen()` refuses a committed or non-stopped record | Kept; correction and resumption route around it via new revisions and typed transitions (see "Lifecycle mechanics adaptation") |
 | `src/minions/startup/handoff.py` + stores — Beta→Alpha handoff with receipts | Exists | Kept; Alpha consumes it. The handoff close stays a handoff close only — it does not close the `StartupRecord` or fire the planning trigger |
@@ -42,12 +43,16 @@ A repo replacement bumps the generation, and the new generation runs its
 own Sprint 0; the old generation's package is never presented as the new
 one's start (the baseline model already holds this rule).
 
-For an enrolled project, the gate holds the cadence actions
-(`weekly_planning`, `scrum`, `goal_meeting`, `direction`, …) until the
-record is `done`. Legacy projects get `Legacy` from the gate and run
-exactly as before — Sprint 0 is opt-in by enrollment, never ambient.
-Safety actions and merge observation are not cadence actions: they
-continue for an enrolled project throughout Sprint 0.
+For an enrolled project, the gate holds the cadence actions — the
+full `CADENCE` set in `authorize.py`: `weekly_planning`, `scrum`,
+`goal_meeting`, `direction`, `initiative`, `judgment_dispatch`,
+`war_room_replan` and `decision_filing` — until the record is `done`.
+The execution actions `execute_approved` and `merge_mutation` are
+held alongside the cadence set over the same span. Legacy projects
+get `Legacy` from the gate and run exactly as before — Sprint 0 is
+opt-in by enrollment, never ambient. Safety actions and merge
+observation are not cadence actions: they continue for an enrolled
+project throughout Sprint 0.
 
 ## Lifecycle mechanics adaptation
 
@@ -87,6 +92,11 @@ executable on top of them; everything else in `startup/` is unchanged.
   both sit at generation 1: a crash between close, enqueue and
   restart can neither strand the trigger nor mint Sprint 1 planning
   twice, and one project's row can never collide with another's.
+  The same close step also advances the project's sprint counter
+  past 0 exactly once, where that counter has not yet minted a
+  regular sprint (see "Exit into Sprint 1"): the advance is recorded
+  with the close, so the outbox retry that replays the close after a
+  crash sees it already done and does not advance a second time.
 - **Acceptance and finish compare-and-swap on the current
   revision.** The typed transition that accepts a close or finishes
   one names the (tenant, project, generation, package revision,
@@ -329,6 +339,30 @@ targets (D11) as its basis: Alpha's delivery is reported against
 them as outcomes, and the number of PRs Alpha landed neither
 redefines nor guarantees them.
 
+**The first regular sprint is number 1, not 0.** The sprint counter
+weekly planning bumps (`counter.bump(manifest.name)` in
+`weekly_planning.py`, backed by `src/minions/sprints/store.py` and
+`store_postgres.py`) returns 0 on its first bump for a project: that
+is why every legacy project's first sprint is Sprint 0 today, and it
+is left exactly so for legacy projects. For an enrolled project that
+0 would collide with this phase's name — its first regular sprint
+would be minted "Sprint 0" the moment planning resumes. So the
+durable close step above, and no other step, advances the enrolled
+project's counter past 0 exactly once, consuming the initial 0
+allocation without minting a sprint from it, when the counter has not
+yet minted a regular sprint; the next bump then returns 1 and the
+first regular sprint is Sprint 1. The advance is recorded with the
+close and shares the close step's retry semantics: a crash between
+close, advance and restart, followed by the outbox retry, advances
+exactly once, never twice. A project whose counter has already
+minted regular sprints is left alone — its next number is already
+past 0. One boundary, stated plainly: the counter is keyed by
+project name only (`data[project]`, `WHERE project = %s`), not by
+tenant, in both stores today. That is pre-existing, it is not
+Sprint 0's defect to fix, and this change does not re-key it, does
+not widen to fix it, and does not claim tenant keying for it
+anywhere; it belongs in its own issue.
+
 ## Pause and resume
 
 A Sprint 0 operation is claimed and leased like any startup operation.
@@ -443,3 +477,8 @@ On the test tenant, with enrollment on for two fixture projects only:
     runs Alpha read-only and writes nothing to the repo; a
     grant-revoked fixture commits `blocked` (kind `grant`) and stays
     closed until `grant_restored` or `operator_retry`.
+12. Numbering: each enrolled fixture's first regular sprint after
+    close is Sprint 1, never Sprint 0; a crash between close and
+    trigger, retried, still advances the counter past 0 exactly once
+    and triggers exactly one Sprint 1; the legacy fixture's first
+    sprint is number 0, unchanged.
