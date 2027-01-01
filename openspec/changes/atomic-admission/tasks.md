@@ -11,12 +11,15 @@ any widening of who may spend, or how much, is a separate approval.
   reviews, Dot red-teams. Spec only; no implementation authorized by
   the merge.
 - [ ] **1. Migration: attempt key, digest, bound vector and step
-  records on `budget_holds`.** Attempt-key column with a per-tenant
-  unique index; an attempt-digest column; a payload column for the
-  bound vector and the pinned windows; per-step dispatch records
-  (effect id, fence state, holder token) under the hold, with a
-  unique constraint on effect id for cost writes. **[Sidd: the
-  migration number is yours to approve before this task starts.]**
+  records on `budget_holds`.** Attempt-key and generation columns
+  with uniqueness per (tenant, attempt key, generation) and a
+  partial unique index allowing at most one live generation per
+  attempt; an attempt-digest column; a payload column for the bound
+  vector and the pinned windows; per-step dispatch records (effect
+  id, fence state, holder token, provider key identity,
+  sub-allocation) under the hold, with a unique constraint on effect
+  id for cost writes. **[Sidd: the migration number is yours to
+  approve before this task starts.]**
   Medium risk.
 - [ ] **2. The bounds registry (A7).** Every bound from the design's
   table — project monthly, project sandbox with the projectless
@@ -25,9 +28,14 @@ any widening of who may spend, or how much, is a separate approval.
   source, window rule, committed rule and exact scope identity per
   bound (provider entries keyed by non-secret key id, per primary
   and fallback; the provider limit read from the registry's recorded
-  operator setting per key). Reconciled against `budget.evaluate()`
+  operator setting per key). Recording a provider key's spend limit
+  is an owner-approved policy act, recorded as such; an
+  unprovisioned key's bound stands UNCONFIGURED and fails closed.
+  Reconciled against `budget.evaluate()`
   and the web route; display-only figures recorded as display-only.
-  Each bound is registered at the scope it has today. No cap value
+  Each bound is registered at the scope it has today — the global
+  bound as every tenant's chat rows across all key identities plus
+  its live holds. No cap value
   changes. Medium risk.
 - [ ] **2a. Scope migrations (only on Sidd's approval, per bound).**
   Widening the global bound beyond chat-surface rows, or the
@@ -41,7 +49,9 @@ any widening of who may spend, or how much, is a separate approval.
   window to a per-bound computation (project, tenant incl. untagged
   rows, launch total and per-sprint share, operator cohort, global,
   provider per key identity), each in one statement, with live holds
-  counted net of their proven consumption and carried across window
+  counted net of their proven consumption — per key/step
+  sub-allocation for provider bounds (no cross-key netting), at the
+  summed remainder for the shared bounds — and carried across window
   boundaries. Fixtures prove the per-bound figure equals the Python
   rule on the same ledger, including superseded estimates and
   verified-lineage negative rows. Medium risk.
@@ -57,9 +67,12 @@ any widening of who may spend, or how much, is a separate approval.
 - [ ] **5. Adversarial verification on real Postgres.** The fixture
   set under "Fixtures" below, run against native Postgres (not
   PGlite): parallel admissions racing each bound, both runtimes
-  racing the global bound, midpoint and cross-midnight windows,
+  racing the shared provider bound, two keys' chat replies racing
+  the global bound, midpoint and cross-midnight windows,
   crash at each dispatch point, fallback under one hold, attempt-key
-  replay, writer races (settle, correction, release, cap revision)
+  replay, rollover races (concurrent revalidators, old-token retry),
+  release racing a delayed caller, writer races (settle, correction,
+  release, cap revision)
   against admissions, and mixed old/new workers under shadow. No
   task after this one starts until these pass. Medium risk.
 - [ ] **5a. The paid-writer coverage map and cutover fencing.**
@@ -100,8 +113,13 @@ any widening of who may spend, or how much, is a separate approval.
   one hold, one refusal naming the bound;
 - two projects of one operator racing the operator bound: exactly
   one admission, although both project bounds had headroom;
-- a Python admission and a web admission racing the global bound:
-  exactly one, and the global figure counts both surfaces;
+- a Python admission and a web admission racing the shared provider
+  bound: exactly one, and the provider bound counts both surfaces
+  under its key;
+- two chat replies under two different provider keys racing the
+  global bound: both count against it regardless of key, exactly one
+  admitted; attempts under independent keys are neither charged
+  against nor refused by each other's provider bounds;
 - an admission whose size is below the conservative floor is raised
   to the floor; a fallback dispatch charges inside the same hold;
 - a cost row above the reserved amount is written in full, counts
@@ -145,6 +163,24 @@ any widening of who may spend, or how much, is a separate approval.
   release, cap revision vs admission, provider-key routing change vs
   admission — each observes exactly one ordering, and no bound is
   overspent;
+- window rollover: two concurrent revalidators/replayers produce
+  exactly one next generation; the old generation's token fails its
+  fence afterwards; a rollover with a step already fenced is refused
+  and the old exposure carries; a settled generation is never
+  resurrected;
+- per-key sub-allocations: primary $0.40 under key A and fallback
+  $0.60 under key B reserve $1.00 once at the shared bounds and
+  $0.40/$0.60 at the keys; A's landed row does not reduce B's
+  outstanding; the same steps under one key combine; a signed
+  correction lands as an idempotent adjustment, never a second base
+  charge;
+- release racing a delayed caller: the release revokes the unsent
+  token in the same write, headroom returns only after the
+  revocation is durable, and the delayed caller sends nothing; a
+  release replayed with the same reason returns the receipt
+  unmutated;
+- opposite fallback orders (A→B vs B→A) acquiring provider locks in
+  globally sorted order: no deadlock on real Postgres;
 - shadow mode over mixed old/new workers: no hold written, committed
   and settled figures unchanged from the deciding paths, and no
   double reservation; a bound the coverage map shows as shared with

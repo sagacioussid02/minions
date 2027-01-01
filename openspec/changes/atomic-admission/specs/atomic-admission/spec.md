@@ -23,12 +23,20 @@ them, or refuses naming the bound that failed and writes nothing.
 - **THEN** exactly one is admitted, although each project's own bound
   had headroom for both
 
-#### Scenario: A chat call and a crew call race the global bound
+#### Scenario: A chat call and a crew call race the shared provider bound
 - **WHEN** a web chat reply and a crew call are admitted concurrently
-  against the shared provider key and the global headroom covers only
-  one
-- **THEN** exactly one is admitted; neither path can see a global
-  figure that excludes the other's surface
+  under the same provider key and that key's provider headroom covers
+  only one
+- **THEN** exactly one is admitted; the provider bound counts both
+  surfaces spending under its key, in spend and in live holds alike
+
+#### Scenario: Two keys' chat replies race the global bound
+- **WHEN** two chat replies served under two different provider keys
+  are admitted concurrently and the global (service-wide chat)
+  headroom covers only one
+- **THEN** exactly one is admitted: the global bound counts every
+  tenant's chat rows across all key identities, with no key filter,
+  exactly as it does today, plus the live holds charged against it
 
 #### Scenario: A bound cannot be computed
 - **WHEN** any applicable bound's committed figure cannot be read
@@ -64,13 +72,24 @@ identity of the primary and of each fallback, by a non-secret key id
 that is null, missing or malformed SHALL refuse admission; a bound
 SHALL be unlimited only when the registry records it as explicitly
 unlimited. A figure that is only displayed SHALL be recorded as
-display-only and SHALL NOT be enforced.
+display-only and SHALL NOT be enforced. Recording a provider key's
+spend limit in the registry SHALL be an owner-approved policy act;
+until it is approved and recorded, that key's provider bound SHALL
+stand UNCONFIGURED and admissions under it SHALL fail closed.
 
 #### Scenario: A provider cap is not configured
 - **WHEN** admission is requested under a provider key identity that
   has no recorded limit in the registry
 - **THEN** the admission is refused naming the provider bound as
   unconfigured; no limit is inferred from another key or surface
+
+#### Scenario: Provisioning a provider limit is a policy act
+- **WHEN** a provider key has no recorded limit and a limit is
+  proposed for recording in the registry
+- **THEN** the limit takes effect only as an owner-approved policy
+  act recorded in the registry; before that approval the bound stays
+  unconfigured and admissions under the key fail closed — the limit
+  is never treated as an already-existing cap
 
 #### Scenario: A cap value is malformed
 - **WHEN** a bound's recorded cap cannot be read as a number
@@ -84,26 +103,35 @@ shadow comparison of the old-scope and new-scope committed figures
 recorded. Widening the global bound beyond chat-surface rows, or the
 operator bound beyond launch spend, SHALL NOT take effect inside an
 admission change without that approval; until then the stricter
-existing interpretation stays in force. Spend SHALL be attributed
-to a provider bound only under the key identity actually used, for
-the primary and each fallback separately; spend whose key identity
-cannot be established SHALL fail closed and SHALL NOT be attributed
-by inference.
+existing interpretation stays in force. The global bound's current
+scope SHALL be preserved exactly until then: every tenant's
+chat-surface rows across all key identities, with no key filter and
+no crew rows, plus the live holds charged against that bound. The
+provider bound SHALL count both surfaces (chat and crew) spending
+under its key identity, in spend and in live holds alike. Spend
+SHALL be attributed to a provider bound only under the key identity
+actually used, for the primary and each fallback separately; spend
+whose key identity cannot be established SHALL fail closed and
+SHALL NOT be attributed by inference.
 
 #### Scenario: The global scope migration is not yet approved
 - **WHEN** crew spend exists under the shared key and the migration
   widening the global bound beyond chat rows has not been approved
 - **THEN** the global bound is enforced at its current chat-row
-  scope, the crew spend is counted by the bounds that do cover it
-  today, and the shadow comparison records what the widened figure
+  scope — every tenant's chat rows across all key identities, plus
+  the live holds charged against it — the crew spend is counted by
+  the bounds that do cover it today (the shared provider bound among
+  them), and the shadow comparison records what the widened figure
   would have been
 
 #### Scenario: Two keys, two provider bounds
 - **WHEN** one tenant spends under key A and another under key B,
   and a third attempt falls back from key A to key B
 - **THEN** each spend counts against its own key's provider bound —
-  the fallback step against B's — and no tenant is attributed to a
-  provider whose credentials it did not use
+  the fallback step against B's — no tenant is attributed to a
+  provider whose credentials it did not use, and an attempt spending
+  only under key A is neither charged against nor refused by key B's
+  bound
 
 #### Scenario: Key identity unknown
 - **WHEN** a dispatch's provider key identity cannot be established
@@ -116,7 +144,12 @@ id is the admission id, and it SHALL carry the caller's attempt key
 (a crew run, operation and attempt ordinal, or a chat message claim
 id), unique per tenant, together with a server-derived attempt digest
 over the exact scope, the payload hash, the pricing-table version,
-the configured limits and the claim id.
+the configured limits and the claim id. The attempt record SHALL be
+immutable once written; admissions under one attempt key SHALL be
+generations of that attempt, unique per (tenant, attempt key,
+generation), and at most one generation of an attempt SHALL be live
+(non-terminal) at any time. A settled or released generation SHALL
+never be resurrected.
 
 #### Scenario: A retry after a crash
 - **WHEN** a caller crashes after admission and retries the same
@@ -141,6 +174,26 @@ the configured limits and the claim id.
 - **THEN** the stored reply or receipt is returned and nothing is
   dispatched, reserved or charged again
 
+#### Scenario: Rollover takes the next generation, never a resurrection
+- **WHEN** a live, never-sent hold's pinned window rolls over and
+  the attempt revalidates under the windows requirement
+- **THEN** the old generation is released with the window-rollover
+  reason and the next generation is written under the same attempt
+  key in the same transaction; a settled or released generation is
+  never resurrected
+
+#### Scenario: Two callers race a rollover
+- **WHEN** two callers concurrently revalidate or replay the same
+  attempt at a window rollover
+- **THEN** exactly one wins the compare-and-swap; the other receives
+  the winning generation or the terminal receipt, and never a second
+  live hold
+
+#### Scenario: An old token retries after a rollover
+- **WHEN** a caller holding the previous generation's holder token
+  presents it after a rollover
+- **THEN** its fence transition fails and it sends nothing
+
 ### Requirement: Dispatch is fenced per step, before any wire call
 Each provider effect an attempt may make — the primary call, each
 fallback call, each tool call in a bounded tool loop — SHALL be a
@@ -152,7 +205,13 @@ and SHALL recheck authorization and the step's priced fit against
 the hold's remaining size immediately before sending. No provider
 effect, including thread creation, SHALL precede the admission and
 the step's marker. A step that may already have been sent SHALL
-never be resent.
+never be resent. The pre-send compare-and-swap SHALL be the step's
+irreversible decision point: before it, a revocation refuses the
+step; after it, the step is possibly sent and SHALL only reconcile,
+never replay, and no second holder SHALL dispatch a step standing
+in `sending`. No database lock SHALL be held across the provider
+wire call; the fence is the durable marker plus the holder-token
+check.
 
 #### Scenario: Two workers race one attempt key
 - **WHEN** two real workers present the same attempt key and digest
@@ -178,6 +237,13 @@ never be resent.
   token for a step another worker has since fenced
 - **THEN** its fence transition fails and it sends nothing
 
+#### Scenario: A release revokes an unsent token
+- **WHEN** a hold is released while a delayed caller still holds a
+  step's unsent holder token
+- **THEN** the release revokes the token in the same write and
+  returns headroom only once the revocation is durable; the delayed
+  caller's fence transition fails and it sends nothing
+
 #### Scenario: A step cannot be priced
 - **WHEN** a step's model is missing from the pricing table, or a
   tool loop has no configured maximum
@@ -190,13 +256,30 @@ the one pricing table: the primary model at its configured maximum
 output for the input actually sent, plus the configured tool-call
 allowance at each tool model's worst case, plus the fallback model at
 its maximum output when a fallback is configured. A caller SHALL NOT
-reserve less than this floor.
+reserve less than this floor. The reservation SHALL also be
+sub-allocated per provider key: each step's priced worst case SHALL
+be recorded against the key identity that step will spend under, and
+a provider bound SHALL be charged its key's sub-allocations —
+combined where steps share one key — never the hold's combined
+total; the shared bounds SHALL count the hold once, at its total.
 
 #### Scenario: A fallback fires
 - **WHEN** the primary provider fails and the attempt falls back to
   the fallback model
 - **THEN** the fallback's cost lands under the same hold, inside the
   amount already reserved; no second admission is made
+
+#### Scenario: Primary and fallback under different keys
+- **WHEN** an attempt's primary is priced at $0.40 under key A and
+  its fallback at $0.60 under key B
+- **THEN** the shared bounds reserve the combined $1.00 once, key
+  A's provider bound carries a $0.40 sub-allocation and key B's a
+  $0.60 sub-allocation, and no key is charged the other's exposure
+
+#### Scenario: Primary and fallback under the same key
+- **WHEN** an attempt's primary and fallback both spend under key A
+- **THEN** their sub-allocations combine under key A, and the shared
+  bounds still count the hold once, at its total
 
 #### Scenario: Actual cost exceeds the reservation
 - **WHEN** a provider bills more than the reserved worst case
@@ -225,16 +308,29 @@ count as `unknown` from its pre-send marker — before any process has
 a chance to mark it — and SHALL keep counting until that step is
 settled on evidence or released as below. Knowledge SHALL settle per
 step: a hold closes only when every step is settled or released, and
-while any step is unresolved the hold SHALL count its remaining —
-the reservation net of the consumption its landed rows prove — never
-the full reservation added on top of spend already counted from those
-rows. No timer, sweeper or expiry SHALL zero, release or discount an
-unknown hold or an unresolved step. An explicit release of an
-unknown hold SHALL require the operator authorized for that scope
-under the existing override policy, SHALL record an immutable reason
-and the evidence relied on, and SHALL NOT be replayable; a cost row
-that lands after such a release SHALL still be written in full and
-count.
+while any step is unresolved the hold SHALL count its remaining,
+netted per sub-allocation: each provider key's remaining is its
+sub-allocation net of the consumption its own steps' landed rows
+prove, the hold's remaining for the shared bounds is the sum of the
+sub-allocation remainders, and a row under one key SHALL NOT net
+against another key's remainder — never the full reservation added
+on top of spend already counted from those rows. No timer, sweeper
+or expiry SHALL zero, release or discount an unknown hold or an
+unresolved step. An explicit release of an unknown hold SHALL
+require the operator authorized for that scope under the existing
+override policy and SHALL record an immutable reason and the
+evidence relied on; a release SHALL be applied at most once — a
+replay with the same reason SHALL return the stored receipt without
+mutation, and a different reason SHALL be refused. A release SHALL
+compare-and-swap the hold's current claim and step-marker state and
+SHALL revoke every unsent step's holder token in the same write,
+returning headroom only once the revocation is durable; a release
+SHALL NOT record or imply that proven usage became zero. A proven
+signed correction or verified estimate adjustment to a step's cost
+SHALL be recorded as an adjustment with its own lineage and an
+idempotent adjustment receipt linked to the step's effect id, never
+as a second base charge for that effect. A cost row that lands after
+a release SHALL still be written in full and count.
 
 #### Scenario: Settle replayed
 - **WHEN** settle is called twice for one admission
@@ -249,6 +345,34 @@ count.
 #### Scenario: A release with a different reason
 - **WHEN** a released hold is released again with a different reason
 - **THEN** the second release is refused and the original receipt stands
+
+#### Scenario: A release replayed with the same reason
+- **WHEN** a released hold is released again with the same reason
+- **THEN** the stored receipt is returned and nothing is mutated
+
+#### Scenario: Release races a delayed caller
+- **WHEN** a hold with a claimed but unsent step is released while
+  the step's caller is delayed
+- **THEN** the release revokes the caller's token in the same write;
+  when the caller wakes, its fence transition fails and it sends
+  nothing, and the headroom was returned only after the revocation
+  was durable
+
+#### Scenario: A known cost under one key does not consume another key's exposure
+- **WHEN** the primary's $0.40 cost row lands under key A while the
+  fallback's $0.60 under key B is still unknown
+- **THEN** key A's sub-allocation is consumed by the landed row, key
+  B's provider bound still counts the full $0.60 outstanding, and
+  the shared bounds count the landed $0.40 plus the $0.60 remainder
+  — never $1.40 and never $0.40 alone
+
+#### Scenario: A correction is an adjustment, not a second charge
+- **WHEN** a proven signed correction adjusts a step's
+  already-written cost
+- **THEN** the correction lands as an adjustment with its own
+  lineage and an idempotent receipt linked to the effect id;
+  replaying it returns the receipt, and the effect still has
+  exactly one base charge
 
 #### Scenario: The primary is known, the fallback is not
 - **WHEN** the primary step's cost row has landed and the fallback
@@ -307,7 +431,11 @@ adjustments, and cap or key changes to the bounds registry — SHALL
 take the advisory locks for every scope it touches in the one
 canonical order (provider, global, operator, tenant, project), or
 run under a serializable isolation level that provably excludes the
-same races. No writer SHALL move a bound unfenced.
+same races. No writer SHALL move a bound unfenced. A writer acting
+on a hold SHALL take the locks of every bound in the hold's bound
+vector and every provider key in its sub-allocations. Within one
+lock class, locks over several identities SHALL be acquired in one
+globally sorted order by identity.
 
 #### Scenario: Settlement races an admission
 - **WHEN** a settle for one hold and an admission against the same
@@ -329,6 +457,12 @@ same races. No writer SHALL move a bound unfenced.
 - **THEN** exactly one ordering is observed by both, and the final
   committed figure reflects the true rows and the release's recorded
   reason, with no spend lost or double-counted
+
+#### Scenario: Opposite fallback orders cannot deadlock
+- **WHEN** one attempt falls back from key A to key B while another
+  falls back from key B to key A, concurrently
+- **THEN** both acquire the provider-class locks in the same
+  globally sorted order by key identity, and neither deadlocks
 
 ### Requirement: Nonbillable work is never blocked by admission
 Work that makes no paid provider call SHALL NOT call admission, hold
@@ -392,7 +526,15 @@ NOT rewrite a row's timestamp. A live hold's remaining — its
 reservation net of the consumption its own rows prove — SHALL keep
 counting in later windows' committed figures as outstanding exposure
 until the hold closes, and SHALL never be counted twice alongside
-the rows that prove its consumption.
+the rows that prove its consumption. A rollover revalidation SHALL
+follow the generation rules of the admission-id requirement: it
+SHALL be one compare-and-swap transaction under the canonical locks,
+allowed only when the record proves no step was claimed or sent; it
+SHALL fence the old generation's holder token, release that
+generation with the window-rollover reason, and write the next
+generation against the new window; exactly one concurrent caller
+SHALL win; and a previous generation's holder token SHALL fail its
+fence transition after a rollover.
 
 #### Scenario: Admission at the edge of UTC midnight
 - **WHEN** an admission is taken at 23:59:59 UTC and its cost row
@@ -427,7 +569,11 @@ the rows that prove its consumption.
 - **WHEN** an attempt was admitted in one window, no step has been
   fenced yet, and the window rolls over before dispatch
 - **THEN** the stale admission is not spent: under the canonical
-  locks the old hold is released with the window-rollover reason
-  and a fresh admission is taken against the new window, or the
-  attempt is refused — and a hold settled in a prior window is
-  returned as a receipt only, never as a current admission
+  locks, and only if the record proves no step was claimed or sent,
+  the old generation's holder token is fenced, the old generation is
+  released with the window-rollover reason, and the next generation
+  is written against the new window in the same transaction — or
+  the attempt is refused, in which case the old exposure carries
+  until it settles on evidence or is safely released; a hold settled
+  in a prior window is returned as a receipt only, never as a
+  current admission

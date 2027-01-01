@@ -77,14 +77,20 @@ atomic decision.
   The caller supplies a stable attempt key and the server derives an
   attempt digest over the exact scope, payload, pricing and limits;
   admitting the same attempt twice returns the same hold, never a
-  second reservation. A per-step dispatch fence (A2a) means the hold
+  second reservation. Attempts are immutable records with
+  generations: a window rollover releases the never-sent generation
+  and writes the next under the same attempt key — a settled or
+  released generation is never resurrected. A per-step dispatch fence (A2a) means the hold
   can never be spent twice: a possibly-sent step is reconciled, never
   resent.
 - **A3. Conservative sizing.** The reserved amount covers the primary
   call's worst case, its tool calls and the fallback model's worst
   case, priced from the one parity table (`cost.py` /
   `agent-chat/cost.ts`). A fallback can therefore never charge outside
-  a reservation.
+  a reservation. The reservation is sub-allocated per provider key —
+  each step's worst case against the key it will spend under — so
+  one key's known cost never consumes another key's outstanding
+  exposure, and the shared bounds count the hold once, at its total.
 - **A4. Idempotent settle and release, keyed by the admission id.**
   An uncertain provider effect becomes `unknown` and keeps counting;
   no expiry ever zeroes it. Knowledge settles per effect: one landed
@@ -92,7 +98,12 @@ atomic decision.
   unresolved remainder, counted net of what has landed — never the
   full reservation added on top of counted spend. Only settlement on
   evidence for every step, or an operator release with a reason,
-  ends a hold.
+  ends a hold. Netting happens inside each key's sub-allocation,
+  never across keys; a correction is an idempotent adjustment with
+  its own lineage, never a second base charge; and a release fences
+  the dispatch fence — revoking unsent tokens in the same write,
+  headroom returned only once the revocation is durable — and never
+  records or implies that usage became zero.
 - **A5. The web chat path joins the same admission.** The chat route
   admits before dispatch, under the durable message claim #752 R-3
   requires; both providers consume the one hold; the cost row is

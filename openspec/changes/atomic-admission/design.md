@@ -19,8 +19,9 @@
 - **Uncertainty counts, visibly, until it is resolved.** An effect
   whose usage cannot be established is `unknown` and counts — in
   full while nothing about it is known, and by its unresolved
-  remainder once part of it is proven (A4). Nothing in this design
-  expires, sweeps or estimates an unknown hold to zero.
+  remainder (per key/step sub-allocation, A3/A4) once part of it is
+  proven. Nothing in this design expires, sweeps or estimates an
+  unknown hold to zero.
 
 ## The bounds
 
@@ -53,8 +54,8 @@ unlimited — unlimited is never inferred from absence.
 | Launch total | launch budget setting read by `budget.evaluate()` | launch window | effective spend of the launch cohort + its live holds |
 | Launch per-sprint share | launch per-sprint share/held figures read by `budget.evaluate()` | per sprint | the sprint's effective spend + its live holds, against its share of the launch total |
 | Operator | operator daily cap setting (launch `operator_cap`) | UTC day | effective spend of the operator's cohort + its live holds |
-| Global | `MINIONS_AGENT_CHAT_GLOBAL_DAILY_BUDGET_USD` (web) | UTC day | effective spend of the tenants spending under the bound's key identity (see the scope rule below) |
-| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id. Until such a setting exists for a key, that key's provider bound is UNCONFIGURED and admissions under it fail closed | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
+| Global | `MINIONS_AGENT_CHAT_GLOBAL_DAILY_BUDGET_USD` (web) | UTC day | effective spend of every tenant's `surface = 'agent_chat'` rows — all tenants, all key identities, no key filter and no crew rows, exactly as `agentChatSpendTodayAllTenants()` sums them today — plus the live holds charged against this bound |
+| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id (provisioning that setting is an owner-approved policy act — see below). Until such a setting exists for a key, that key's provider bound is UNCONFIGURED and admissions under it fail closed | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
 
 Two scope widenings were proposed by an earlier draft and are **not**
 corrections this change may make on its own: the global bound today
@@ -68,6 +69,21 @@ the stricter existing interpretation stays in force until the
 migration is approved. Until then, admission enforces each bound at
 exactly the scope it has today — bound-for-bound, no wider and no
 narrower.
+
+Two consequences of keeping today's scopes exactly. First, the
+global bound's chat scope spans **every** key identity in use: a
+chat reply counts against it whichever provider key served it, and
+the live holds charged against it count too, until the approved
+migration above says otherwise. Second, the provider bound is the
+one that follows the key: it counts both surfaces (chat and crew)
+spending under its key identity, in spend and in live holds alike —
+so a cross-surface race is arbitrated by the shared provider bound
+today, and by the global bound only after its scope migration is
+approved. And a provider limit does not exist until it is
+provisioned: recording a provider account's spend limit in the
+registry is itself an owner-approved policy act — setting a cap,
+not discovering one — and until that approval the key's bound stays
+UNCONFIGURED and admissions under it fail closed (A7).
 
 Provider attribution follows the key actually spent under: a tenant's
 spend counts against a provider bound only when the call was made
@@ -94,6 +110,11 @@ interacts with actual ledger timestamps is specified under
    bounds and cannot deadlock. (Today's per-(tenant, project) key,
    `budget_hold:{tenant_uuid}:{project}`, stays the project lock; the
    wider scopes, provider included, get keys of the same spelling.)
+   Within one class, an attempt that touches several identities — a
+   primary and its fallbacks under different provider keys, say —
+   takes those locks in one globally sorted order by identity, so
+   an attempt falling back A→B and another falling back B→A acquire
+   in the same order and cannot deadlock either.
 2. For each applicable bound, compute committed with the shared rule
    in one statement per bound (the `committed_in` shape: ledger sum
    plus live-holds sum, one snapshot per statement, all inside the one
@@ -116,6 +137,10 @@ run under a serializable isolation level that provably excludes the
 same races. A per-statement snapshot is safe only because every
 writer is fenced this way and admission rechecks under the locks;
 an unfenced writer is a defect in this design, not an optimisation.
+For a writer acting on a hold — settle, release, correction —
+"every scope it touches" means every bound in the hold's bound
+vector and every provider key in its sub-allocations (A3), acquired
+in the same canonical order, within-class sorted by identity.
 
 The JSON hold store cannot take part: it cannot lock against Postgres
 writers. A scope still on the JSON store is refused by `admit` with a
@@ -130,8 +155,8 @@ admission does not silently widen to cover them.)
 - The caller supplies an attempt key that identifies the logical
   attempt: for a crew call, its run id, operation and attempt ordinal;
   for a chat reply, the durable message claim id #752 R-3 requires.
-  `budget_holds` gains an attempt-key column with a unique index per
-  tenant.
+  `budget_holds` gains an attempt-key column and a generation
+  column (below).
 - The attempt's identity is not the caller's word alone. The server
   derives an **attempt digest** over the exact scope, the payload
   hash, the pricing-table version, the configured limits and the
@@ -141,6 +166,16 @@ admission does not silently widen to cover them.)
   recorded one**; a replay whose digest, size or scope differs — in
   either direction, larger or smaller — is refused, and the recorded
   hold is unchanged. A genuinely new attempt carries a new key.
+- The attempt record is immutable once written; admissions under it
+  are **generations**. Uniqueness is per (tenant, attempt key,
+  generation), and at most one generation of an attempt is ever
+  live: a partial unique index allows at most one non-terminal hold
+  per (tenant, attempt key). A generation ends settled, released or
+  resolved from `unknown`; the window rollover (see "Windows,
+  timestamps and carry-over") writes the **next** generation as a
+  new hold under the same attempt record — it never mutates or
+  resurrects a terminal generation, and a settled or released
+  generation stays terminal forever.
 - A replay of a settled or released attempt returns the stored reply
   or receipt only. It never dispatches, never reserves and never
   produces a new provider effect.
@@ -179,6 +214,15 @@ hold, recorded before any wire call:
   main call: no provider effect happens before `admit` has written
   the hold and the step's marker is fenced.
 
+The pre-send CAS is the **irreversible decision point** of a step.
+Before it, revoking the claim refuses the step outright (A4's
+release rules); after it, the step is possibly sent and can only
+reconcile — it is never replayed, and no second holder may dispatch
+a step standing in `sending`. The fence is a durable marker plus
+the holder-token check, not a database lock held across the wire:
+no transaction or advisory lock is held open during the provider
+call itself.
+
 ## A3. Conservative sizing
 
 The size is computed by the admission, from the call's own configured
@@ -197,7 +241,25 @@ raised to the computed floor. If any element of the floor cannot be
 priced — a model missing from the parity table, a tool call with no
 configured maximum, an unbounded context — admission refuses: an
 attempt whose worst case cannot be bounded is never admitted on a
-partial estimate. If the actual cost exceeds the reservation — a
+partial estimate.
+
+**The reservation is sub-allocated per provider key.** The combined
+floor is what the shared bounds (project, tenant, operator, global,
+launch) reserve — counted once, at the hold's total. But each
+step's priced worst case is also recorded as a sub-allocation
+against the provider key that step will actually spend under: the
+primary's worst case against the primary's key, each fallback's
+against its own key, each tool call against its model's key. A
+provider bound is charged its key's sub-allocations, never the
+hold's combined total; if the primary and a fallback share one key,
+their sub-allocations combine under that key. Consumption nets per
+sub-allocation (A4): a landed row for a step under key A reduces
+A's outstanding exposure and no other key's — there are no
+cross-key credits, and no key is ever charged for exposure another
+key holds. (Example: primary $0.40 under A, fallback max $0.60
+under B — the shared bounds reserve $1.00 once, A's provider bound
+carries $0.40, B's carries $0.60, and A's known cost never consumes
+B's outstanding $0.60.) If the actual cost exceeds the reservation — a
 provider billed more than its configured maximum — the true row is
 still written (the ledger is truth), the hold's consumption exceeds
 its amount, the excess counts against every bound immediately, and
@@ -217,8 +279,19 @@ the admission id and makes each transition idempotent:
   is known, settle closes the hold and releases the unused remainder.
   Settling a settled hold returns it unchanged.
 - **Release** (no dispatch happened, or the operator's decision):
-  requires a reason, as today. Releasing a released hold with the same
-  reason returns the existing receipt; with a different reason it is
+  requires a reason, as today. A release is fenced against the
+  dispatch fence: it compare-and-swaps the hold's current claim and
+  step-marker state and **revokes every unsent step's holder token
+  in the same write**, and headroom is returned only once that
+  revocation is durable — a delayed caller holding a revoked token
+  fails its pre-send CAS and sends nothing. If any step already
+  stands in `sending`, the release cannot make that step unsent:
+  the hold's unresolved remainder stays `unknown` (below) unless
+  the separately authorized override release for unknown holds is
+  used, and no release — of either kind — ever records or implies
+  that proven usage became zero; late actual rows still land and
+  count. Releasing a released hold with the same reason returns the
+  existing receipt, without mutation; with a different reason it is
   refused.
 - **Unknown** (dispatched, usage unestablished — timeout, crash,
   provider error after the request may have landed): the hold becomes
@@ -239,15 +312,28 @@ the admission id and makes each transition idempotent:
   committed counts the hold's **remaining** — its reservation net of
   the consumption its own landed rows prove, by the shared committed
   rule — never the full reservation added on top of spend already
-  counted from those rows. Only when every step is settled, or
-  released as below, does the hold close, releasing the verified
-  unused remainder.
+  counted from those rows. The netting is **per sub-allocation**
+  (A3): each provider key's remaining is its sub-allocation net of
+  the consumption its own steps' landed rows prove, and the hold's
+  remaining for the shared bounds is the sum of the sub-allocation
+  remainders. A row under key A never nets against key B's
+  remainder. Only when every step is settled, or released as below,
+  does the hold close, releasing the verified unused remainder.
+- **Corrections keep their own lineage.** A proven signed correction
+  or a verified estimate adjustment to a step's cost is recorded as
+  an adjustment with its own lineage and an idempotent adjustment
+  receipt, linked to the step's effect id — never as a second base
+  charge for that effect. Replaying the adjustment returns its
+  receipt unchanged; the base row is written exactly once (A2a).
 - **Explicit release of an unknown hold** requires the operator
   authorized for that scope under the existing override policy —
   this design does not expand who may override — acting on the
   current state of the hold, with an immutable reason and the
-  evidence relied on recorded on the hold. A release cannot be
-  replayed. A late cost row that lands after a release still lands:
+  evidence relied on recorded on the hold. An explicit release is
+  applied at most once: a replay presenting the same reason returns
+  the stored receipt without mutation; a different reason is
+  refused. It never records or implies that the hold's usage was
+  proven zero. A late cost row that lands after a release still lands:
   it is written in full, counts against the bounds, and is linked to
   the released hold, so a release never erases real spend.
 
@@ -281,13 +367,27 @@ headroom; it ends only by settling on evidence or by an operator
 release with a reason.
 
 If dispatch has not yet happened and the pinned window rolls over
-before the step's pre-send fence (A2a), the stale admission is not
-spent: the attempt revalidates atomically before sending — in one
-transaction under the canonical locks, the old hold is released with
-the window-rollover reason and a fresh admission is taken against
-the new window, or the attempt is refused. A hold settled in a prior
-window is never returned as a current admission; a replay returns
-its receipt only (A2).
+before any step's pre-send fence (A2a), the stale admission is not
+spent: the attempt **revalidates** atomically, in one transaction
+under the canonical locks, before any sending marker exists.
+Revalidation is a compare-and-swap on the live generation (A2),
+allowed only when the record proves no step could have been sent —
+no step stands `claimed` or `sending` — and in that one transaction
+it fences the old generation's holder token so it can never pass a
+pre-send CAS, releases the old generation with the window-rollover
+reason, and writes the next generation against the new window,
+recording both generations' bound vectors on the attempt record.
+Exactly one caller wins the CAS; a concurrent rollover or replay
+caller receives the winning generation or the terminal receipt,
+never a second live hold. A settled or released generation is
+never resurrected — revalidation applies only to a live, never-sent
+hold. If revalidation refuses — a step was already fenced, or the
+new window's bounds have no headroom — nothing is dispatched, and
+the old generation's exposure carries (above) until it settles on
+evidence or is safely released. An old generation's holder token
+presented after a rollover fails its fence transition and sends
+nothing. A hold settled in a prior window is never returned as a
+current admission; a replay returns its receipt only (A2).
 
 ## A5. The web chat path joins the same admission
 
@@ -309,12 +409,14 @@ row under the hold and effect id → settle. Concretely:
   that write fails the hold is marked `unknown`, so the money is
   accounted as unestablished rather than invisible.
 - The per-minute rate limit is unchanged and stays where it is; it is
-  a rate limit, not a bound. **Recorded decision (B2 gate, Jan 1,
-  2027): its fail-open posture is accepted knowingly and kept.** The
-  rate limit exists to smooth bursts, not to bound spend; every bound
-  is enforced by admission, which fails closed, so a rate limiter
-  that errs open cannot admit spend past any cap. Reversing this
-  decision is a separate change, not a silent fix inside this one.
+  a rate limit, not a bound, and its existing fail-open posture is
+  retained **unchanged and out of scope** for this change. No gate
+  decision about it is recorded here, and nothing in this change
+  should be read as the owner approving or revisiting it. (For
+  orientation only: the rate limit smooths bursts rather than
+  bounding spend, and every bound is enforced by admission, which
+  fails closed. Changing the limiter's posture is a separate
+  change, not a silent fix inside this one.)
 - The durable claim is also the dispatch fence: the claim id is the
   attempt key (A2), and the per-step pre-send markers (A2a) are
   recorded under it before any provider call, so a crashed reply is
@@ -343,7 +445,10 @@ registry, and — for scope and key changes — an owner-approved policy
 migration (see "The bounds" above); no surface grows a private cap.
 Registry changes take the canonical locks (A1), so a cap or key
 change cannot race the admissions it governs. No cap **value**
-changes in this change.
+changes in this change. Recording a provider key's spend limit in
+the registry is an owner-approved policy act — a cap being set, not
+a fact being transcribed; until it is approved and recorded, that
+key's provider bound is UNCONFIGURED and fails closed.
 
 ## Failure behavior
 
