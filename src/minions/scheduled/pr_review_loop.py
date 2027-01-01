@@ -1658,7 +1658,7 @@ def _record_merge_reconcile(
     merged_at: datetime,
     target_status: DecisionStatus,
     reason: str,
-) -> None:
+) -> dict[str, Any] | None:
     """Mark an ask whose merge is a fact but whose draft receipt or
     lifecycle did not land, for the sweep's read-only reconciling pass
     (#534 r5/r6).
@@ -1680,28 +1680,33 @@ def _record_merge_reconcile(
     merge whose settle was lost is never relabelled "merged by hand"
     by the pass that recovers it, and a draft reassigned since the
     merge is never touched on this marker's say-so.
+
+    The write itself is the store's guarded patch (#534 r9): it merges
+    the marker into the record as freshly read under the store's lock,
+    so it can never write back this pass's stale copy over a
+    concurrent owner answer or newer metadata. Returns the marker
+    written, or None when no marker was written (no linked draft, or
+    the guarded write refused — the record changed under this pass).
     """
     from minions.dossiers.pr import RECONCILE_KEY
     from minions.dossiers.refresh import DRAFT_ID_KEY
 
     if not _dossier_extra(decision).get(DRAFT_ID_KEY):
-        return
-    _save_extra(
-        decision_store,
-        decision,
-        **{
-            RECONCILE_KEY: {
-                "effect": "merged",
-                "pr_number": number,
-                "pr_url": pr_url,
-                "head_sha": head_sha,
-                "merged_at": merged_at.isoformat(),
-                "origin_status": decision.status.value,
-                "target_status": target_status.value,
-                "reason": reason,
-            }
-        },
+        return None
+    marker: dict[str, Any] = {
+        "effect": "merged",
+        "pr_number": number,
+        "pr_url": pr_url,
+        "head_sha": head_sha,
+        "merged_at": merged_at.isoformat(),
+        "origin_status": decision.status.value,
+        "target_status": target_status.value,
+        "reason": reason,
+    }
+    patched = decision_store.patch_extra(
+        decision.id, {RECONCILE_KEY: marker}, expect_tenant=decision.tenant_id
     )
+    return marker if patched is not None else None
 
 
 def merge_dossier_pr(
@@ -1718,13 +1723,32 @@ def merge_dossier_pr(
 
     Owner-approved class (task 5 census): the kill switch and the freeze
     gate this merge; crew consent does not."""
-    from minions.dossiers.pr import BLOCKED_KEY, RECONCILE_KEY, pinned
+    from minions.dossiers.pr import ATTEMPT_KEY, BLOCKED_KEY, RECONCILE_KEY, pinned
     from minions.models.dossier import DossierStatus
 
     def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
         return DossierSweepOutcome(
             decision_id=str(decision.id), project=decision.project, action=action, reason=reason
         )
+
+    def guarded_settle(target: DecisionStatus, reason: str, *, clear_attempt: bool = False) -> None:
+        """Settle this ask from APPROVED in one conditional store
+        write (#534 r9): the settle lands only on a record still
+        standing at APPROVED, so a terminal owner answer that landed
+        mid-pass is preserved exactly as stored — the first-pass
+        counterpart of the recovery's marked CAS."""
+        done = decision_store.settle_guarded(
+            decision.id,
+            expect_tenant=decision.tenant_id,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=target,
+            reason=reason,
+            clear_keys=(ATTEMPT_KEY,) if clear_attempt else (),
+        )
+        if done is not None:
+            decision.status = done.status
+            decision.resolved_at = done.resolved_at
+            decision.resolved_reason = done.resolved_reason
 
     number, head_sha, path = pinned(decision)
     if decision.status != DecisionStatus.APPROVED:
@@ -1738,6 +1762,19 @@ def merge_dossier_pr(
         # from another repo settles and merges nothing.
         return out("blocked", "the GitHub response did not match the asked-about pull request")
     if pr.merged:
+        # Causality is read from the record, never assumed from the
+        # observation alone (#534 r9): a fenced crew attempt tied to
+        # this exact PR number and head — persisted before the merge
+        # call itself, below — establishes the crew's merge. Without
+        # one the crew cannot have merged (it never merges without
+        # recording the attempt first), and the merge is the owner's.
+        attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+        crew_attempt = (
+            isinstance(attempt, dict)
+            and attempt.get("pr_number") == number
+            and attempt.get("head_sha") == head_sha
+        )
+        cause = "merged" if crew_attempt else "merged by hand"
         if not _terminal_evidence_recorded(
             decision,
             "merged",
@@ -1750,7 +1787,9 @@ def merge_dossier_pr(
             # strand the ask over an "open" record (#534 r3). Retryable.
             return out(
                 "waiting",
-                "the PR was merged by hand, but that terminal observation is not recorded yet",
+                "the PR was merged, but that terminal observation is not recorded yet"
+                if crew_attempt
+                else "the PR was merged by hand, but that terminal observation is not recorded yet",
             )
         if not _transition_draft_lifecycle(
             decision,
@@ -1764,7 +1803,9 @@ def merge_dossier_pr(
             # failure, or the draft changed under the ask. Record the
             # read-only reconciliation BEFORE settling, so a later pass
             # finishes the draft instead of stranding it PR_OPEN under
-            # a settled ask (#534 r6).
+            # a settled ask (#534 r6). The marker records the cause
+            # established above, so the recovering pass never re-derives
+            # it (#534 r9).
             _record_merge_reconcile(
                 decision_store,
                 decision,
@@ -1773,9 +1814,9 @@ def merge_dossier_pr(
                 head_sha=head_sha,
                 merged_at=now or datetime.now(tz=UTC),
                 target_status=DecisionStatus.EXECUTED,
-                reason="merged by hand",
+                reason=cause,
             )
-        decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
+        guarded_settle(DecisionStatus.EXECUTED, cause, clear_attempt=crew_attempt)
         return out("gone", "already merged")
     if pr.state != "open":
         if not _terminal_evidence_recorded(
@@ -1790,9 +1831,7 @@ def merge_dossier_pr(
                 "waiting",
                 "the dossier PR was closed, but that terminal observation is not recorded yet",
             )
-        decision_store.update_status(
-            decision.id, DecisionStatus.TIMED_OUT, reason="the dossier PR was closed"
-        )
+        guarded_settle(DecisionStatus.TIMED_OUT, "the dossier PR was closed")
         return out("gone", "the PR was closed")
     if pr.head_sha != head_sha:
         return out("reasked", "the PR's head changed after the owner was asked")
@@ -1800,12 +1839,41 @@ def merge_dossier_pr(
     if files != {path}:
         reason = f"the PR changes more than {path}: {', '.join(sorted(str(f) for f in files))}"
         if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
-            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+            # A guarded patch, not a whole-record save of this pass's
+            # copy (#534 r9): the refusal note can never write back a
+            # stale status over a concurrent owner answer.
+            decision_store.patch_extra(
+                decision.id, {BLOCKED_KEY: reason}, expect_tenant=decision.tenant_id
+            )
         return out("blocked", reason)
     if kill_switch_off:
         return out("waiting", "the autonomy kill switch is off (MINIONS_AUTONOMY=off)")
     if frozen:
         return out("waiting", "agent merges are frozen for this project")
+    # Fence the attempt BEFORE the possible external effect (#534 r9):
+    # a durable intent tied to the exact PR number and head this pass
+    # is about to merge. If the intent cannot be recorded, the merge
+    # is not attempted — the crew never merges unrecorded. The intent
+    # is what later establishes causality when the merge is observed:
+    # if every write after the effect is lost (the reconcile marker
+    # included), the observing pass reads the attempt and settles with
+    # the crew's cause instead of asserting a hand merge it has no
+    # evidence for. A refused or empty merge result clears the intent
+    # again — that attempt effected nothing.
+    attempt = {
+        "effect": "merge_attempt",
+        "pr_number": number,
+        "pr_url": pr.html_url,
+        "head_sha": head_sha,
+        "recorded_at": (now or datetime.now(tz=UTC)).isoformat(),
+    }
+    if (
+        decision_store.patch_extra(
+            decision.id, {ATTEMPT_KEY: attempt}, expect_tenant=decision.tenant_id
+        )
+        is None
+    ):
+        return out("waiting", "the merge attempt could not be recorded; nothing was merged")
     try:
         merged = github.merge_pull_request(
             number=number,
@@ -1815,10 +1883,15 @@ def merge_dossier_pr(
     except GitHubError as e:
         # Branch protection or a moved head: the owner merges by hand.
         reason = f"GitHub refused the merge: {e}"[:300]
+        changes: dict[str, Any] = {ATTEMPT_KEY: None}
         if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
-            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+            changes[BLOCKED_KEY] = reason
+        decision_store.patch_extra(decision.id, changes, expect_tenant=decision.tenant_id)
         return out("blocked", reason)
     if not merged:
+        decision_store.patch_extra(
+            decision.id, {ATTEMPT_KEY: None}, expect_tenant=decision.tenant_id
+        )
         return out("blocked", "GitHub did not merge it")
     # The merge is executed and irreversible: the effect is recorded on
     # the ask itself (EXECUTED below) and never replayed. The draft is
@@ -1840,11 +1913,22 @@ def merge_dossier_pr(
     # "merged by hand": the crew's effect relabelled as a human's.
     # The marker now stands from the moment the merge lands and
     # clears only once the receipt, the lifecycle AND the settle are
-    # all durable; the failure between the external success and the
-    # marker write itself remains the one uncertain window, and it is
-    # reconciled from the marker, never replayed.
+    # all durable. The one window r8 left — the failure between the
+    # external success and the marker write itself — is fenced by
+    # the attempt recorded before the effect (#534 r9): an observing
+    # pass reads it and settles with the crew's cause, never an
+    # asserted hand merge.
+    #
+    # The finish itself is one conditional store write (#534 r9).
+    # When the receipt and the lifecycle are durable, the marked CAS
+    # settles the ask and clears the marker and the attempt together,
+    # as a patch of the freshly read record — metadata another writer
+    # landed during the finish survives, and a marker replaced
+    # mid-finish refuses the whole finish. When they are not durable,
+    # the settle is the guarded one — it lands only on the matching
+    # origin — and the marker stays for the reconciling pass.
     merged_at = now or datetime.now(tz=UTC)
-    _record_merge_reconcile(
+    marker = _record_merge_reconcile(
         decision_store,
         decision,
         number=number,
@@ -1869,15 +1953,32 @@ def merge_dossier_pr(
         merged_at=merged_at,
         pr_url=pr.html_url,
     )
-    settled = decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
-    if reconciled:
-        # Everything the marker records is durable, so it clears —
-        # with the settled fields copied back onto this object first,
-        # so the clear's save cannot clobber the settle it follows.
-        decision.status = settled.status
-        decision.resolved_at = settled.resolved_at
-        decision.resolved_reason = settled.resolved_reason
-        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+    if reconciled and marker is not None:
+        done = decision_store.settle_marked(
+            decision.id,
+            mark_key=RECONCILE_KEY,
+            expect_mark=marker,
+            expect_tenant=decision.tenant_id,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            also_clear=(ATTEMPT_KEY,),
+        )
+        if done is None:
+            # The marker this pass wrote was cleared or replaced by
+            # another writer mid-finish: that writer owns the
+            # recovery now. This pass settles nothing and clears
+            # nothing; a later pass reconciles from the marker that
+            # stands.
+            return out(
+                "waiting",
+                "the recorded merge changed under this pass; a later pass reconciles",
+            )
+        decision.status = done.status
+        decision.resolved_at = done.resolved_at
+        decision.resolved_reason = done.resolved_reason
+    else:
+        guarded_settle(DecisionStatus.EXECUTED, "merged", clear_attempt=marker is None)
     return out("merged")
 
 
@@ -2336,7 +2437,7 @@ def _reconcile_merged_dossier(
     so its ask is left for the ordinary paths. Anything else leaves
     the key in place for a later pass.
     """
-    from minions.dossiers.pr import RECONCILE_KEY, pinned
+    from minions.dossiers.pr import ATTEMPT_KEY, RECONCILE_KEY, pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
     from minions.models.dossier import DossierStatus
 
@@ -2407,6 +2508,9 @@ def _reconcile_merged_dossier(
             origin_status=origin,
             target_status=settle_target,
             reason=recorded_reason if settle_target is not None else None,
+            # The fenced attempt the merge was recorded under (#534
+            # r9) has done its work once the recovery completes.
+            also_clear=(ATTEMPT_KEY,),
         )
         if done is None:
             return False
@@ -2650,8 +2754,7 @@ def sweep_dossier_prs(
                         # record the read-only reconciliation BEFORE
                         # the settle, so a later pass finishes the
                         # draft instead of stranding it PR_OPEN under a
-                        # timed-out ask (#534 r6). The settle itself is
-                        # unchanged — the owner's answer is not reopened.
+                        # timed-out ask (#534 r6).
                         _record_merge_reconcile(
                             decision_store,
                             d,
@@ -2662,13 +2765,26 @@ def sweep_dossier_prs(
                             target_status=DecisionStatus.TIMED_OUT,
                             reason="the dossier PR was merged by hand",
                         )
-                    decision_store.update_status(
+                    # The settle is the guarded one (#534 r9): it
+                    # lands only on a record still standing at
+                    # PENDING, so an owner answer that landed during
+                    # this pass's own reads — above all during the
+                    # lifecycle transition — is preserved exactly as
+                    # stored instead of being overwritten by the
+                    # hand-merge timeout.
+                    done = decision_store.settle_guarded(
                         d.id,
-                        DecisionStatus.TIMED_OUT,
+                        expect_tenant=d.tenant_id,
+                        origin_status=DecisionStatus.PENDING,
+                        target_status=DecisionStatus.TIMED_OUT,
                         reason="the dossier PR was merged by hand"
                         if pr.merged
                         else "the dossier PR was closed",
                     )
+                    if done is not None:
+                        d.status = done.status
+                        d.resolved_at = done.resolved_at
+                        d.resolved_reason = done.resolved_reason
                     out.append(
                         DossierSweepOutcome(decision_id=str(d.id), project=d.project, action="gone")
                     )

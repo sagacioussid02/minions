@@ -173,3 +173,159 @@ def test_settle_marked_refuses_a_marker_it_does_not_own(tmp_path):
         )
         is None
     )
+
+
+def test_settle_marked_binds_the_tenant_exactly_missing_vs_present(tmp_path):
+    """#534 r9: the marked CAS binds the tenant exactly — an unstamped
+    record is not interchangeable with a stamped one, in either
+    direction (r8 refused only when both sides named a tenant)."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    unstamped = _marked(store)  # tenant_id None
+    assert (
+        store.settle_marked(
+            unstamped.id,
+            mark_key="recovery_mark",
+            expect_mark=MARK,
+            expect_tenant="tenant-a",
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+        )
+        is None
+    )
+    stamped = _decision()
+    stamped.tenant_id = "tenant-a"
+    stamped.__pydantic_extra__ = {"recovery_mark": dict(MARK)}
+    store.save(stamped)
+    store.update_status(stamped.id, DecisionStatus.APPROVED)
+    assert (
+        store.settle_marked(
+            stamped.id,
+            mark_key="recovery_mark",
+            expect_mark=MARK,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+        )
+        is None
+    )
+    # Neither refusal wrote anything.
+    for d, status in ((unstamped, DecisionStatus.APPROVED), (stamped, DecisionStatus.APPROVED)):
+        got = store.get(d.id)
+        assert got is not None and got.status is status
+        assert (got.model_extra or {}).get("recovery_mark") == MARK
+
+
+def test_settle_marked_also_clear_drops_companion_keys(tmp_path):
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    d.__pydantic_extra__ = {"recovery_mark": dict(MARK), "attempt": {"effect": "merge_attempt"}}
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED)
+    done = store.settle_marked(
+        d.id,
+        mark_key="recovery_mark",
+        expect_mark=MARK,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        also_clear=("attempt",),
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    got = store.get(d.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("recovery_mark") is None
+    assert (got.model_extra or {}).get("attempt") is None
+
+
+def test_patch_extra_merges_onto_the_fresh_record(tmp_path):
+    """#534 r9: the guarded patch touches only the extras of the
+    record as stored — a concurrent writer's fields survive a patch
+    issued from a stale copy, and the patch never writes a status."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED, reason="approved")
+    # A concurrent writer lands metadata and the owner's later answer.
+    fresh = store.get(d.id)
+    assert fresh is not None
+    fresh.__pydantic_extra__ = {"later_receipt": {"via": "independent writer"}}
+    store.save(fresh)
+    store.update_status(d.id, DecisionStatus.REJECTED, reason="owner declined")
+    patched = store.patch_extra(
+        d.id, {"dossier_merge_attempt": {"pr_number": 7}}, expect_tenant=None
+    )
+    assert patched is not None and patched.status is DecisionStatus.REJECTED
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.REJECTED
+    assert got.resolved_reason == "owner declined"
+    assert (got.model_extra or {}).get("later_receipt") == {"via": "independent writer"}
+    assert (got.model_extra or {}).get("dossier_merge_attempt") == {"pr_number": 7}
+    # Tenant binding is exact, and a missing record is a quiet None.
+    assert store.patch_extra(d.id, {"x": 1}, expect_tenant="tenant-a") is None
+    assert (
+        store.patch_extra("00000000-0000-0000-0000-000000000000", {"x": 1}, expect_tenant=None)
+        is None
+    )
+    got = store.get(d.id)
+    assert got is not None and (got.model_extra or {}).get("x") is None
+
+
+def test_settle_guarded_settles_only_at_the_origin(tmp_path):
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    store.save(d)
+    done = store.settle_guarded(
+        d.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.PENDING,
+        target_status=DecisionStatus.TIMED_OUT,
+        reason="the dossier PR was merged by hand",
+    )
+    assert done is not None and done.status is DecisionStatus.TIMED_OUT
+    assert done.resolved_reason == "the dossier PR was merged by hand"
+    # A second settle from the same origin no longer applies.
+    again = store.settle_guarded(
+        d.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.PENDING,
+        target_status=DecisionStatus.TIMED_OUT,
+        reason="rewritten",
+    )
+    assert again is not None and again.resolved_reason == "the dossier PR was merged by hand"
+
+
+def test_settle_guarded_preserves_a_terminal_owner_answer(tmp_path):
+    """#534 r9, Dot HOLD point 1 at the store level: the guarded
+    settle reads the record fresh under the lock, so an owner answer
+    that landed after the caller's copy was read is preserved exactly
+    — and clear_keys still land in the same write."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    d.__pydantic_extra__ = {"dossier_merge_attempt": {"pr_number": 7}}
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED)
+    store.update_status(d.id, DecisionStatus.REJECTED, reason="owner declined")
+    done = store.settle_guarded(
+        d.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged by hand",
+        clear_keys=("dossier_merge_attempt",),
+    )
+    assert done is not None and done.status is DecisionStatus.REJECTED
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.REJECTED
+    assert got.resolved_reason == "owner declined"
+    assert (got.model_extra or {}).get("dossier_merge_attempt") is None
+    # Tenant binding is exact, missing-vs-present included.
+    assert (
+        store.settle_guarded(
+            d.id,
+            expect_tenant="tenant-a",
+            origin_status=DecisionStatus.REJECTED,
+            target_status=DecisionStatus.EXECUTED,
+        )
+        is None
+    )

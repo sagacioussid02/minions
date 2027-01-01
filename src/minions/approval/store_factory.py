@@ -52,6 +52,24 @@ class DecisionStoreLike(Protocol):
         origin_status: DecisionStatus | None = None,
         target_status: DecisionStatus | None = None,
         reason: str | None = None,
+        also_clear: tuple[str, ...] = (),
+    ) -> Decision | None: ...
+    def patch_extra(
+        self,
+        decision_id: UUID | str,
+        changes: dict[str, object],
+        *,
+        expect_tenant: str | None,
+    ) -> Decision | None: ...
+    def settle_guarded(
+        self,
+        decision_id: UUID | str,
+        *,
+        expect_tenant: str | None,
+        origin_status: DecisionStatus,
+        target_status: DecisionStatus,
+        reason: str | None = None,
+        clear_keys: tuple[str, ...] = (),
     ) -> Decision | None: ...
 
 

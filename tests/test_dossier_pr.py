@@ -1078,7 +1078,11 @@ def test_an_approved_hand_merge_whose_transition_fails_is_reconciled(
 class _SettleRefusingStore:
     """Delegates to the real decision store; the first EXECUTED settle
     raises, as if the process died between the reconcile marker write
-    and the status settle (#534 r6)."""
+    and the status settle (#534 r6). The settle has been performed by
+    different writes over the rounds — update_status, then the
+    guarded and marked CAS writes (#534 r9) — and the refusal follows
+    whichever write performs it; the assertions it feeds are
+    unchanged."""
 
     def __init__(self, inner: DecisionStore) -> None:
         self._inner = inner
@@ -1087,11 +1091,22 @@ class _SettleRefusingStore:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+    def _refuse(self, status: DecisionStatus | None) -> None:
         if status is DecisionStatus.EXECUTED and self.refusals:
             self.refusals -= 1
             raise RuntimeError("the settle write was lost")
+
+    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+        self._refuse(status)
         return self._inner.update_status(decision_id, status, **kw)
+
+    def settle_guarded(self, decision_id: Any, **kw: Any) -> Any:
+        self._refuse(kw.get("target_status"))
+        return self._inner.settle_guarded(decision_id, **kw)
+
+    def settle_marked(self, decision_id: Any, **kw: Any) -> Any:
+        self._refuse(kw.get("target_status"))
+        return self._inner.settle_marked(decision_id, **kw)
 
 
 def test_a_crew_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
@@ -1142,7 +1157,9 @@ def test_a_crew_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> Non
 class _TimedOutSettleRefusingStore:
     """Delegates to the real decision store; the first TIMED_OUT
     settle raises, as if the process died between the reconcile
-    marker write and the status settle (#534 r7)."""
+    marker write and the status settle (#534 r7). As with
+    _SettleRefusingStore, the refusal follows whichever write
+    performs the settle — since r9, the guarded CAS."""
 
     def __init__(self, inner: DecisionStore) -> None:
         self._inner = inner
@@ -1151,11 +1168,22 @@ class _TimedOutSettleRefusingStore:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+    def _refuse(self, status: DecisionStatus | None) -> None:
         if status is DecisionStatus.TIMED_OUT and self.refusals:
             self.refusals -= 1
             raise RuntimeError("the settle write was lost")
+
+    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+        self._refuse(status)
         return self._inner.update_status(decision_id, status, **kw)
+
+    def settle_guarded(self, decision_id: Any, **kw: Any) -> Any:
+        self._refuse(kw.get("target_status"))
+        return self._inner.settle_guarded(decision_id, **kw)
+
+    def settle_marked(self, decision_id: Any, **kw: Any) -> Any:
+        self._refuse(kw.get("target_status"))
+        return self._inner.settle_marked(decision_id, **kw)
 
 
 def test_a_pending_hand_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
@@ -1650,6 +1678,238 @@ def test_a_private_dossier_opens_no_pr_and_a_pr_failure_keeps_the_draft(tmp_path
     out, saved = _analysis(tmp_path, publish=True, open_pr=broken)
     assert out.status == "drafted" and "could not be opened" in out.detail
     assert [d.status for d in saved] == [DossierStatus.DRAFTED]
+
+
+# ---- first-pass settles get the recovery's guards (#534 r9) -------------------
+
+
+def test_a_first_pass_pending_hand_merge_preserves_a_concurrent_owner_answer(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r9, Dot HOLD point 1, the pending case): a
+    pending ask whose PR was merged by hand. During the first sweep's
+    own lifecycle transition — no failure, no recovery — the owner's
+    REJECTED lands on the real decision store. In r8 the recovery
+    path had the guarded settle but the first pass did not: its
+    unconditional update_status overwrote the owner's answer with
+    TIMED_OUT / "merged by hand". The first-pass settle is now the
+    same kind of conditional write: it lands only on a record still
+    standing at the origin, and a terminal owner answer is preserved
+    exactly as stored."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    racing = _OwnerRejectsDuringTransition(w.dossiers, w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, dossier_store=racing)
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "owner declined"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+def test_a_first_pass_approved_hand_merge_preserves_a_concurrent_owner_answer(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r9, Dot HOLD point 1, the approved case): the
+    same race on merge_dossier_pr's own already-merged branch. The
+    owner's REJECTED lands during the lifecycle transition; the
+    first-pass EXECUTED settle must not overwrite it with
+    "merged by hand"."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    racing = _OwnerRejectsDuringTransition(w.dossiers, w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, dossier_store=racing)
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "owner declined"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+class _ReceiptDuringTransition:
+    """Delegates to the real dossier store; the moment the crew
+    merge's lifecycle transition runs, an independent writer lands a
+    later receipt on the stored decision — metadata that owes nothing
+    to this pass and must survive its finish (#534 r9, Dot HOLD
+    point 2)."""
+
+    def __init__(
+        self, inner: DossierDraftStore, decisions: DecisionStore, decision_id: Any
+    ) -> None:
+        self._inner = inner
+        self._decisions = decisions
+        self._decision_id = decision_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def transition_lifecycle(self, *args: Any, **kwargs: Any) -> bool:
+        fresh = self._decisions.get(self._decision_id)
+        assert fresh is not None
+        extra = dict(fresh.model_extra or {})
+        extra["later_receipt"] = {"effect": "merged", "via": "independent writer"}
+        fresh.__pydantic_extra__ = extra
+        self._decisions.save(fresh)
+        return self._inner.transition_lifecycle(*args, **kwargs)
+
+
+def test_a_crew_merge_completion_keeps_metadata_written_during_the_finish(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r9, Dot HOLD point 2): the normal crew-success
+    completion. A later independent receipt lands on the stored
+    decision while the pass is finishing. In r8 the settle went
+    through update_status but the marker clear was a whole-record
+    save of the pass's stale copy, and the receipt was gone from the
+    final record. The completion is now the marked single-write CAS:
+    it settles and clears the marker as a patch of the freshly read
+    record, so nothing written during the finish is dropped."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    racing = _ReceiptDuringTransition(w.dossiers, w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, dossier_store=racing)
+    assert out.action == "merged"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert (stored.model_extra or {}).get("later_receipt") == {
+        "effect": "merged",
+        "via": "independent writer",
+    }
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+class _MarkerReplacedDuringTransition:
+    """Delegates to the real dossier store; the moment the crew
+    merge's lifecycle transition runs, another writer replaces the
+    reconcile marker with its own — the finishing pass no longer
+    owns the recovery (#534 r9, Dot HOLD point 2)."""
+
+    REPLACEMENT = {
+        "effect": "merged",
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "head_sha": "another-writers-head",
+        "merged_at": NOW.isoformat(),
+        "origin_status": "approved",
+        "target_status": "executed",
+        "reason": "merged",
+    }
+
+    def __init__(
+        self, inner: DossierDraftStore, decisions: DecisionStore, decision_id: Any
+    ) -> None:
+        self._inner = inner
+        self._decisions = decisions
+        self._decision_id = decision_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def transition_lifecycle(self, *args: Any, **kwargs: Any) -> bool:
+        fresh = self._decisions.get(self._decision_id)
+        assert fresh is not None
+        extra = dict(fresh.model_extra or {})
+        extra[RECONCILE_KEY] = dict(self.REPLACEMENT)
+        fresh.__pydantic_extra__ = extra
+        self._decisions.save(fresh)
+        return self._inner.transition_lifecycle(*args, **kwargs)
+
+
+def test_a_crew_merge_finish_refuses_a_replaced_marker(tmp_path: Path) -> None:
+    """Regression (#534 r9, Dot HOLD point 2): the marker the crew
+    pass wrote is replaced by another writer mid-finish. In r8 the
+    pass settled unconditionally and its whole-record clear then
+    erased the replacement marker as well. The marked CAS refuses:
+    this pass settles nothing, clears nothing, and the replacement
+    marker stands for the pass that owns it."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    racing = _MarkerReplacedDuringTransition(w.dossiers, w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, dossier_store=racing)
+    assert out.action == "waiting"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert (stored.model_extra or {}).get(RECONCILE_KEY) == (
+        _MarkerReplacedDuringTransition.REPLACEMENT
+    )
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+class _MarkerWriteRefusingStore:
+    """Delegates to the real decision store; the first write carrying
+    the reconcile marker is refused, as if the process died on that
+    exact write — after the crew's merge had already landed
+    (#534 r9, Dot HOLD point 3)."""
+
+    def __init__(self, inner: DecisionStore) -> None:
+        self._inner = inner
+        self.refusals = 1
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def save(self, decision: Decision) -> None:
+        if self.refusals and (decision.model_extra or {}).get(RECONCILE_KEY):
+            self.refusals -= 1
+            raise RuntimeError("the marker write was lost")
+        return self._inner.save(decision)
+
+    def patch_extra(self, decision_id: Any, changes: dict[str, Any], **kw: Any) -> Any:
+        if self.refusals and changes.get(RECONCILE_KEY):
+            self.refusals -= 1
+            raise RuntimeError("the marker write was lost")
+        return self._inner.patch_extra(decision_id, changes, **kw)
+
+
+def test_a_crew_merge_whose_marker_write_is_lost_is_never_called_a_hand_merge(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r9, Dot HOLD point 3): the crew merge lands,
+    but the reconcile marker write itself is refused — the one
+    window r8 left open. In r8 no marker existed, so the next pass
+    took the hand-merge branch and settled the ask EXECUTED with
+    resolved_reason "merged by hand" for what was the crew's merge.
+    Before the possible external effect the pass now persists a
+    fenced attempt tied to the exact PR number and head; the attempt
+    survives the lost marker write, and the observing pass settles
+    with the crew's cause — never resending, never asserting a hand
+    merge it has no evidence for."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    refusing = _MarkerWriteRefusingStore(w.decisions)
+    (out,) = _sweep_at(w, NOW, decision_store=refusing)
+    assert out.action == "blocked"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    attempt = (stored.model_extra or {}).get("dossier_merge_attempt")
+    assert attempt and attempt["pr_number"] == w.gh.prs[0].number
+    assert attempt["head_sha"] == w.gh.prs[0].head_sha
+    # The next pass observes the merged PR and finishes the ask with
+    # the crew's recorded cause; nothing is merged a second time.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert not (stored.model_extra or {}).get("dossier_merge_attempt")
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
 
 
 def test_a_waiting_dossier_ask_wakes_the_pr_review_sweep() -> None:
