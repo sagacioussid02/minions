@@ -55,6 +55,7 @@ class DecisionStoreLike(Protocol):
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None: ...
     def patch_extra(
         self,
@@ -78,6 +79,7 @@ class DecisionStoreLike(Protocol):
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None: ...
 
 

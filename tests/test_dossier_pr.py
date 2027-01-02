@@ -2332,3 +2332,227 @@ def test_a_replacement_attempt_survives_a_stale_passes_finish(tmp_path: Path) ->
     assert (stored.model_extra or {}).get(ATTEMPT_KEY) == (_ReplacesAttemptDuringMerge.REPLACEMENT)
     assert not (stored.model_extra or {}).get(RECONCILE_KEY)
     assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+# ---- the finish and the recovery stay bound to their own pin and attempt (#534 r12) ----
+
+
+class _RepinsApprovalDuringMerge(FakeGitHub):
+    """A successful merge on the wire; while the response is in
+    flight, a real decision-store patch re-pins the stored approval
+    to a new head and installs that approval's own merge attempt
+    (#534 r12, Dot HOLD point 1)."""
+
+    NEW_ATTEMPT = {
+        "effect": "merge_attempt",
+        "attempt_id": "new-approval-attempt",
+        "state": "intent",
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "head_sha": "new-head",
+        "recorded_at": NOW.isoformat(),
+    }
+
+    def __init__(self, decisions: DecisionStore, decision_id: Any, **kw: Any) -> None:
+        super().__init__(**kw)
+        self._decisions = decisions
+        self._decision_id = decision_id
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        self._decisions.patch_extra(
+            self._decision_id,
+            {HEAD_SHA_KEY: "new-head", ATTEMPT_KEY: dict(self.NEW_ATTEMPT)},
+            expect_tenant=TENANT,
+        )
+        return super().merge_pull_request(number=number, commit_title=commit_title, sha=sha)
+
+
+def test_a_repinned_approval_is_not_settled_by_the_old_merge(tmp_path: Path) -> None:
+    """Regression (#534 r12, Dot HOLD point 1): during a successful
+    merge of the pinned head, the stored approval is re-pinned to a
+    new head and a new attempt is installed on it. In r11 the old
+    response preserved the new attempt but settled the NEW-head
+    approval EXECUTED / "merged": the finish's fallback settle
+    carried no pin guard, so an effect on the old approval closed
+    the approval that replaced it. The finish's settles are guarded
+    by the exact pin the pass merged on; when the pin has moved,
+    the old effect is recorded in its own scoped receipt — the
+    reconcile marker, carrying the old head — and the standing
+    approval and its attempt are preserved untouched. The recovery
+    that later finishes the recorded merge's draft legs likewise
+    never applies the marker's settle to the re-pinned approval."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    old_head = w.gh.prs[0].head_sha
+    w.gh = _RepinsApprovalDuringMerge(
+        w.decisions, decision.id, prs=w.gh.prs, pr_files=w.gh.pr_files
+    )
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert (stored.model_extra or {}).get(HEAD_SHA_KEY) == "new-head"
+    assert (stored.model_extra or {}).get(ATTEMPT_KEY) == (_RepinsApprovalDuringMerge.NEW_ATTEMPT)
+    # The old effect stands recorded in its own scoped receipt.
+    marker = (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert marker and marker["head_sha"] == old_head
+    assert marker["attempt"]["head_sha"] == old_head
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    # The recovery finishes the recorded merge's draft legs and
+    # clears the marker, but the re-pinned approval is not the
+    # marker's to settle: it stands, with its own attempt.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert (stored.model_extra or {}).get(HEAD_SHA_KEY) == "new-head"
+    assert (stored.model_extra or {}).get(ATTEMPT_KEY) == (_RepinsApprovalDuringMerge.NEW_ATTEMPT)
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+
+
+def _marker_after_a_refused_transition(w: World, decision: Decision) -> dict[str, Any]:
+    """Run the crew merge with the lifecycle transition refused, so
+    the reconcile marker persists with its originating attempt
+    standing (#534 r12 setup)."""
+    (out,) = _sweep_at(w, NOW, dossier_store=_TransitionRefusingStore(w.dossiers))
+    assert out.action == "merged"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    marker = (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert marker
+    return marker
+
+
+def test_a_recovery_clears_only_the_attempt_its_marker_was_recorded_under(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r12, Dot HOLD point 2): the crew merge lands,
+    the lifecycle refuses, the marker persists — and before the next
+    sweep a replacement attempt with a distinct attempt id and a
+    different head is installed on the record. In r11 the recovery
+    read that replacement as the standing attempt and cleared it
+    together with the OLD marker: the replacement was erased by a
+    recovery it never belonged to. The marker now binds its
+    originating attempt identity; the recovery clears only that
+    attempt, never whichever attempt is present at recovery read."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    marker = _marker_after_a_refused_transition(w, decision)
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    originating = (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert originating and originating.get("state") == "confirmed"
+    # The marker binds the attempt it was recorded under.
+    assert marker["attempt"] == originating
+    replacement = {
+        "effect": "merge_attempt",
+        "attempt_id": "replacement-attempt",
+        "state": "intent",
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "head_sha": "another-head",
+        "recorded_at": NOW.isoformat(),
+    }
+    w.decisions.patch_extra(decision.id, {ATTEMPT_KEY: dict(replacement)}, expect_tenant=TENANT)
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert (stored.model_extra or {}).get(ATTEMPT_KEY) == replacement
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+def test_a_recovery_clears_its_own_markers_attempt_when_it_still_stands(
+    tmp_path: Path,
+) -> None:
+    """Control (#534 r12, Dot HOLD point 2): with no replacement
+    installed, the recovery finishes the recorded merge and clears
+    the marker together with the very attempt the marker was
+    recorded under — the binding scopes the clear, it does not
+    disable it."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    _marker_after_a_refused_transition(w, decision)
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert not (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+class _ReplacesAttemptDuringMarkedSettle:
+    """Delegates to the real decision store; the moment the
+    recovery's marked finish runs, another writer installs a
+    replacement attempt before the guarded write executes
+    (#534 r12, Dot HOLD point 2, the during-finish case)."""
+
+    REPLACEMENT = {
+        "effect": "merge_attempt",
+        "attempt_id": "replacement-attempt",
+        "state": "intent",
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "head_sha": "another-head",
+        "recorded_at": NOW.isoformat(),
+    }
+
+    def __init__(self, inner: DecisionStore, decision_id: Any) -> None:
+        self._inner = inner
+        self._decision_id = decision_id
+        self.fired = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def settle_marked(self, decision_id: Any, **kw: Any) -> Any:
+        if not self.fired:
+            self.fired = True
+            self._inner.patch_extra(
+                self._decision_id,
+                {ATTEMPT_KEY: dict(self.REPLACEMENT)},
+                expect_tenant=TENANT,
+            )
+        return self._inner.settle_marked(decision_id, **kw)
+
+
+def test_a_recovery_preserves_a_replacement_installed_during_its_finish(
+    tmp_path: Path,
+) -> None:
+    """Pin (#534 r12, Dot HOLD point 2, the during-finish case): a
+    replacement attempt installed while the recovery's marked finish
+    is in flight refuses the guarded clear, and the finish retries
+    without it — the marker and the settle land, the replacement
+    stands. The marker binding must not weaken this fence."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    _marker_after_a_refused_transition(w, decision)
+    racing = _ReplacesAttemptDuringMarkedSettle(w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, decision_store=racing)
+    assert racing.fired
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert (stored.model_extra or {}).get(ATTEMPT_KEY) == (
+        _ReplacesAttemptDuringMarkedSettle.REPLACEMENT
+    )
+    assert _observed(w, draft).status is DossierStatus.MERGED

@@ -282,3 +282,48 @@ def test_patch_extra_binds_the_pr_url_and_attempt_cas_on_postgres(store: object)
     assert done is not None and done.status is DecisionStatus.EXECUTED
     got = s.get(d2.id)  # type: ignore[attr-defined]
     assert (got.model_extra or {}).get(ATTEMPT_KEY) is None
+
+
+def test_settle_guarded_binds_the_pr_url_exactly_on_postgres(store: object) -> None:
+    """#534 r12: the Postgres settle_guarded binds the record's PR
+    URL as a field, exactly as the file store — a mismatch (a wrong
+    URL, or None against a present one) refuses the whole write in
+    the same FOR UPDATE step; the exact URL settles."""
+    s = store  # type: ignore[assignment]
+    d = _decision()
+    d.pr_url = "https://github.test/pr/7"
+    s.save(d)  # type: ignore[attr-defined]
+    s.update_status(d.id, DecisionStatus.APPROVED, reason="approved")  # type: ignore[attr-defined]
+    assert (
+        s.settle_guarded(  # type: ignore[attr-defined]
+            d.id,
+            expect_tenant=T,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            expect_pr_url="https://github.test/pr/8",
+        )
+        is None
+    )
+    assert (
+        s.settle_guarded(  # type: ignore[attr-defined]
+            d.id,
+            expect_tenant=T,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            expect_pr_url=None,
+        )
+        is None
+    )
+    got = s.get(d.id)  # type: ignore[attr-defined]
+    assert got.status is DecisionStatus.APPROVED
+    done = s.settle_guarded(  # type: ignore[attr-defined]
+        d.id,
+        expect_tenant=T,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        expect_pr_url="https://github.test/pr/7",
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED

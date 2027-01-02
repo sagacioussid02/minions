@@ -175,3 +175,44 @@ def test_settle_marked_is_invisible_to_another_tenant(store: object) -> None:
     got = s.get(d.id)  # type: ignore[attr-defined]
     assert got.status is DecisionStatus.PENDING
     assert (got.model_extra or {}).get(MARK_KEY) == MARK
+
+
+def test_settle_marked_binds_the_pr_url_exactly_on_postgres(store: object) -> None:
+    """#534 r12: the Postgres settle_marked binds the record's PR
+    URL as a field, exactly as the file store — a mismatch refuses
+    the whole write (marker and status untouched) in the same
+    FOR UPDATE step; the exact URL finishes the recovery."""
+    s = store  # type: ignore[assignment]
+    d = _marked()
+    d.pr_url = "https://github.test/pr/7"
+    s.save(d)  # type: ignore[attr-defined]
+    s.update_status(d.id, DecisionStatus.APPROVED, reason="approved")  # type: ignore[attr-defined]
+    assert (
+        s.settle_marked(  # type: ignore[attr-defined]
+            d.id,
+            mark_key=MARK_KEY,
+            expect_mark=MARK,
+            expect_tenant=T,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            expect_pr_url=None,
+        )
+        is None
+    )
+    got = s.get(d.id)  # type: ignore[attr-defined]
+    assert got.status is DecisionStatus.APPROVED
+    assert (got.model_extra or {}).get(MARK_KEY) == MARK
+    done = s.settle_marked(  # type: ignore[attr-defined]
+        d.id,
+        mark_key=MARK_KEY,
+        expect_mark=MARK,
+        expect_tenant=T,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        expect_pr_url="https://github.test/pr/7",
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    got = s.get(d.id)  # type: ignore[attr-defined]
+    assert (got.model_extra or {}).get(MARK_KEY) is None

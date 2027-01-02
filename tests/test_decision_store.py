@@ -523,3 +523,96 @@ def test_the_guarded_settles_refuse_a_replaced_companion_attempt(tmp_path):
     assert got is not None
     assert (got.model_extra or {}).get("dossier_merge_reconcile") is None
     assert (got.model_extra or {}).get("dossier_merge_attempt") is None
+
+
+def test_the_guarded_settles_bind_the_pr_url_exactly(tmp_path):
+    """#534 r12: settle_guarded and settle_marked can bind the
+    record's PR URL as a field — the last piece of the exact pin
+    the merge finish settles on, mirroring patch_extra's r11
+    binding. An expected URL matches only that URL, and an expected
+    None matches only a record that carries none: a mismatch
+    refuses the whole write (nothing settled, nothing cleared), in
+    the same locked step."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    d.pr_url = "https://github.test/pr/7"
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED)
+    assert (
+        store.settle_guarded(
+            d.id,
+            expect_tenant=None,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            expect_pr_url="https://github.test/pr/8",
+        )
+        is None
+    )
+    assert (
+        store.settle_guarded(
+            d.id,
+            expect_tenant=None,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            expect_pr_url=None,
+        )
+        is None
+    )
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.APPROVED
+    done = store.settle_guarded(
+        d.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        expect_pr_url="https://github.test/pr/7",
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    # No expectation placed: the URL is not checked at all.
+    d2 = _decision()
+    d2.pr_url = "https://github.test/pr/9"
+    store.save(d2)
+    store.update_status(d2.id, DecisionStatus.APPROVED)
+    done = store.settle_guarded(
+        d2.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    # settle_marked: the same binding on the marked finish.
+    marker = {"effect": "merged", "pr_number": 7}
+    d3 = _decision()
+    d3.pr_url = "https://github.test/pr/7"
+    d3.__pydantic_extra__ = {"dossier_merge_reconcile": dict(marker)}
+    store.save(d3)
+    store.update_status(d3.id, DecisionStatus.APPROVED)
+    assert (
+        store.settle_marked(
+            d3.id,
+            mark_key="dossier_merge_reconcile",
+            expect_mark=marker,
+            expect_pr_url=None,
+        )
+        is None
+    )
+    got = store.get(d3.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_reconcile") == marker
+    done = store.settle_marked(
+        d3.id,
+        mark_key="dossier_merge_reconcile",
+        expect_mark=marker,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        expect_pr_url="https://github.test/pr/7",
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    got = store.get(d3.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_reconcile") is None

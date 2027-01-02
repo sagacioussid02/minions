@@ -205,6 +205,7 @@ class DecisionStore:
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Finish a marked recovery in one conditional write (#534 r8).
 
@@ -229,7 +230,13 @@ class DecisionStore:
         under ``also_clear`` — checked in the same locked step: a
         companion record replaced by another writer refuses the whole
         finish, so a stale caller never settles over, or clears,
-        another writer's claim."""
+        another writer's claim.
+
+        ``expect_pr_url`` (#534 r12) binds the record's PR URL as a
+        field, exactly as in ``patch_extra``: the dossier merge
+        finish settles only the approval it merged on, so the pin it
+        read — URL included, absent-vs-present exact — is part of
+        the same locked check."""
         with self._locked():
             d = self.get(decision_id)
             if d is None:
@@ -237,6 +244,8 @@ class DecisionStore:
             if (d.model_extra or {}).get(mark_key) != expect_mark:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
                 return None
             if expect_extra is not None and any(
                 (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
@@ -346,6 +355,7 @@ class DecisionStore:
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Settle a record in one conditional write, guarded by its
         current status (#534 r9).
@@ -366,13 +376,20 @@ class DecisionStore:
         ``expect_extra`` (#534 r11) adds the caller's exact expectation
         of further extras — the merge attempt a ``clear_keys`` clear
         would erase — checked in the same locked step, so a settle
-        never clears another writer's replacement claim."""
+        never clears another writer's replacement claim.
+
+        ``expect_pr_url`` (#534 r12) binds the record's PR URL as a
+        field, exactly as in ``patch_extra``, so a settle can carry
+        the caller's full pin — the approval it acted on — in the
+        same locked check."""
 
         with self._locked():
             d = self.get(decision_id)
             if d is None:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
                 return None
             if expect_extra is not None and any(
                 (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()

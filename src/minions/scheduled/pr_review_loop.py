@@ -1847,18 +1847,33 @@ def _record_merge_reconcile(
     by the pass that recovers it, and a draft reassigned since the
     merge is never touched on this marker's say-so.
 
+    The marker also binds the attempt it was recorded under (#534
+    r12): the exact merge attempt standing on the record at this
+    moment, copied into the marker's ``attempt`` field — or an
+    explicit None when no attempt stands, so a recorded absence is
+    distinguishable from a legacy marker that names no attempt at
+    all. The recovery may clear only the attempt the marker binds:
+    an attempt another writer installed after the marker — above
+    all a replacement claim on a re-pinned approval — is not the
+    recovery's to erase, however it reads at recovery time.
+
     The write itself is the store's guarded patch (#534 r9): it merges
     the marker into the record as freshly read under the store's lock,
     so it can never write back this pass's stale copy over a
-    concurrent owner answer or newer metadata. Returns the marker
-    written, or None when no marker was written (no linked draft, or
-    the guarded write refused — the record changed under this pass).
+    concurrent owner answer or newer metadata. The install is also
+    a CAS on the marker slot itself (#534 r12): it lands only while
+    no marker stands, so a marker another writer installed in this
+    pass's window is never overwritten by this pass's older effect —
+    that writer owns its recovery. Returns the marker written, or
+    None when no marker was written (no linked draft, or the
+    guarded write refused — the record changed under this pass).
     """
-    from minions.dossiers.pr import RECONCILE_KEY
+    from minions.dossiers.pr import ATTEMPT_KEY, RECONCILE_KEY
     from minions.dossiers.refresh import DRAFT_ID_KEY
 
     if not _dossier_extra(decision).get(DRAFT_ID_KEY):
         return None
+    standing_attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
     marker: dict[str, Any] = {
         "effect": "merged",
         "pr_number": number,
@@ -1868,9 +1883,13 @@ def _record_merge_reconcile(
         "origin_status": decision.status.value,
         "target_status": target_status.value,
         "reason": reason,
+        "attempt": dict(standing_attempt) if isinstance(standing_attempt, dict) else None,
     }
     patched = decision_store.patch_extra(
-        decision.id, {RECONCILE_KEY: marker}, expect_tenant=decision.tenant_id
+        decision.id,
+        {RECONCILE_KEY: marker},
+        expect_tenant=decision.tenant_id,
+        expect_absent=(RECONCILE_KEY,),
     )
     return marker if patched is not None else None
 
@@ -1904,25 +1923,49 @@ def merge_dossier_pr(
             decision_id=str(decision.id), project=decision.project, action=action, reason=reason
         )
 
-    def guarded_settle(target: DecisionStatus, reason: str, *, clear_attempt: bool = False) -> None:
+    def guarded_settle(target: DecisionStatus, reason: str, *, clear_attempt: bool = False) -> Any:
         """Settle this ask from APPROVED in one conditional store
         write (#534 r9): the settle lands only on a record still
         standing at APPROVED, so a terminal owner answer that landed
         mid-pass is preserved exactly as stored — the first-pass
         counterpart of the recovery's marked CAS.
 
+        The settle is also guarded by the exact pin this pass acted
+        on (#534 r12): the PR number, head, target path, linked
+        draft and PR URL it read, checked in the same locked write.
+        A record re-pinned mid-pass — a new head approved in place
+        of the one this pass merged or observed — is a different
+        approval, and this pass's effect must not close it; the
+        write refuses and the caller reports the ask as waiting on
+        the standing approval instead.
+
         When the settle would also clear the merge attempt, the
         clear is a per-attempt CAS (#534 r11): the guarded write
         carries this pass's exact attempt as an expectation, and if
         another writer replaced the attempt mid-pass the write
-        refuses — the settle is then retried without the clear, so
-        the ask still settles and the replacement attempt stands
-        preserved for its own writer."""
+        refuses — the settle is then retried without the clear (the
+        pin guard kept), so the ask still settles and the
+        replacement attempt stands preserved for its own writer.
+        Returns the settled record, or None when a guard refused."""
+        from minions.dossiers.pr import HEAD_SHA_KEY, PR_NUMBER_KEY
+        from minions.dossiers.refresh import DRAFT_ID_KEY, TARGET_PATH_KEY
+
+        pin_guard: dict[str, Any] = {
+            PR_NUMBER_KEY: number,
+            HEAD_SHA_KEY: head_sha,
+            TARGET_PATH_KEY: path,
+        }
+        draft_id_here = _dossier_extra(decision).get(DRAFT_ID_KEY)
+        if draft_id_here:
+            pin_guard[DRAFT_ID_KEY] = draft_id_here
         attempt_guard: dict[str, Any] | None = None
         if clear_attempt:
             standing = _dossier_extra(decision).get(ATTEMPT_KEY)
             if isinstance(standing, dict):
                 attempt_guard = {ATTEMPT_KEY: standing}
+        expect: dict[str, Any] = dict(pin_guard)
+        if attempt_guard is not None:
+            expect.update(attempt_guard)
         done = decision_store.settle_guarded(
             decision.id,
             expect_tenant=decision.tenant_id,
@@ -1930,7 +1973,8 @@ def merge_dossier_pr(
             target_status=target,
             reason=reason,
             clear_keys=(ATTEMPT_KEY,) if clear_attempt else (),
-            expect_extra=attempt_guard,
+            expect_extra=expect,
+            expect_pr_url=decision.pr_url,
         )
         if done is None and attempt_guard is not None:
             done = decision_store.settle_guarded(
@@ -1939,11 +1983,14 @@ def merge_dossier_pr(
                 origin_status=DecisionStatus.APPROVED,
                 target_status=target,
                 reason=reason,
+                expect_extra=pin_guard,
+                expect_pr_url=decision.pr_url,
             )
         if done is not None:
             decision.status = done.status
             decision.resolved_at = done.resolved_at
             decision.resolved_reason = done.resolved_reason
+        return done
 
     number, head_sha, path = pinned(decision)
     if decision.status != DecisionStatus.APPROVED:
@@ -2178,6 +2225,15 @@ def merge_dossier_pr(
     # attempt is left standing, untouched, for its own writer.
     attempt_confirmed = _patch_attempt_state(decision_store, decision, "confirmed")
     confirmed_attempt = {**attempt, "state": "confirmed"}
+    if attempt_confirmed:
+        # This pass's copy now carries the attempt as confirmed, so
+        # the reconcile marker written below binds the attempt as it
+        # stands in the store (#534 r12) — the recovery may clear
+        # exactly that attempt, and no other.
+        decision.__pydantic_extra__ = {
+            **_dossier_extra(decision),
+            ATTEMPT_KEY: confirmed_attempt,
+        }
     # The merge is executed and irreversible: the effect is recorded on
     # the ask itself (EXECUTED below) and never replayed. The draft is
     # touched only through the identity-bound terminal CAS — the
@@ -2250,6 +2306,20 @@ def merge_dossier_pr(
         # another writer replaced the attempt mid-finish, the write
         # refuses and is retried without the clear — the ask and the
         # marker settle, and the replacement attempt stands.
+        #
+        # Both writes also carry the claim's pin expectation and the
+        # record's PR URL (#534 r12): the settle lands only on the
+        # approval this pass merged on. In r11 the retry without the
+        # attempt guard was unguarded, so a re-pin landing during
+        # the merge — a new head approved in place of the merged
+        # one, with its own attempt installed — was settled
+        # EXECUTED by the old effect: the fallback dropped the one
+        # guard that refused and kept no other. The retry now drops
+        # only the attempt expectation; the pin guard is never
+        # dropped, and a moved pin refuses both writes.
+        finish_expect: dict[str, Any] = dict(pin_expectation)
+        if attempt_confirmed:
+            finish_expect[ATTEMPT_KEY] = confirmed_attempt
         done = decision_store.settle_marked(
             decision.id,
             mark_key=RECONCILE_KEY,
@@ -2259,7 +2329,8 @@ def merge_dossier_pr(
             target_status=DecisionStatus.EXECUTED,
             reason="merged",
             also_clear=(ATTEMPT_KEY,) if attempt_confirmed else (),
-            expect_extra={ATTEMPT_KEY: confirmed_attempt} if attempt_confirmed else None,
+            expect_extra=finish_expect,
+            expect_pr_url=decision.pr_url,
         )
         if done is None and attempt_confirmed:
             done = decision_store.settle_marked(
@@ -2270,13 +2341,17 @@ def merge_dossier_pr(
                 origin_status=DecisionStatus.APPROVED,
                 target_status=DecisionStatus.EXECUTED,
                 reason="merged",
+                expect_extra=dict(pin_expectation),
+                expect_pr_url=decision.pr_url,
             )
         if done is None:
             # The marker this pass wrote was cleared or replaced by
-            # another writer mid-finish: that writer owns the
-            # recovery now. This pass settles nothing and clears
-            # nothing; a later pass reconciles from the marker that
-            # stands.
+            # another writer mid-finish, or the approval this pass
+            # merged on was re-pinned under it: that writer owns
+            # the record now. This pass settles nothing and clears
+            # nothing; the recorded merge stands in its marker for
+            # a later pass to reconcile, and the standing approval
+            # and its attempt are preserved exactly as stored.
             return out(
                 "waiting",
                 "the recorded merge changed under this pass; a later pass reconciles",
@@ -2285,7 +2360,19 @@ def merge_dossier_pr(
         decision.resolved_at = done.resolved_at
         decision.resolved_reason = done.resolved_reason
     else:
-        guarded_settle(DecisionStatus.EXECUTED, "merged", clear_attempt=marker is None)
+        settled = guarded_settle(DecisionStatus.EXECUTED, "merged", clear_attempt=marker is None)
+        if settled is None:
+            # A guard refused — above all the pin guard (#534 r12):
+            # the approval this pass merged on changed under it, so
+            # its effect settles nothing. The merge itself is a fact
+            # and stands recorded in the marker (when one was
+            # written) for the reconciling pass; the standing
+            # approval is preserved for its own pass.
+            return out(
+                "waiting",
+                "the approval changed under this pass; the recorded merge "
+                "stands for reconciliation",
+            )
     return out("merged")
 
 
@@ -2782,7 +2869,31 @@ def _reconcile_merged_dossier(
     origin: DecisionStatus | None = None
     if origin_status in (DecisionStatus.PENDING.value, DecisionStatus.APPROVED.value):
         origin = DecisionStatus(origin_status)
-    settle_target = target if (origin is not None and recorded_reason is not None) else None
+    # And only onto the approval the marker was recorded under
+    # (#534 r12): the marker records the merged pin (PR number and
+    # head), and if the ask has since been re-pinned — a new head
+    # approved in place of the merged one — the standing approval
+    # is a different approval, and the recorded effect must not
+    # settle it. The draft legs below still finish (they bind the
+    # recorded URL, not the ask's pin); the finish then clears the
+    # marker without touching the standing approval, which is left
+    # to its own pass. A marker that records no pin field binds
+    # nothing here — the check is over what the marker claims.
+    _current_number, _current_head, _current_path = pinned(decision)
+    recorded_number = key.get("pr_number")
+    recorded_head = key.get("head_sha")
+    recorded_number_int: int | None = None
+    if recorded_number is not None:
+        with suppress(TypeError, ValueError):
+            recorded_number_int = int(recorded_number)
+    pin_matches = (
+        recorded_number_int is None
+        or _current_number is None
+        or recorded_number_int == _current_number
+    ) and (recorded_head is None or recorded_head == _current_head)
+    settle_target = (
+        target if (origin is not None and recorded_reason is not None and pin_matches) else None
+    )
 
     def complete_recovery() -> bool:
         """Finish everything the marker records, in one conditional
@@ -2808,14 +2919,37 @@ def _reconcile_merged_dossier(
         clear a marker it did not finish.
         """
         # The fenced attempt the merge was recorded under (#534 r9)
-        # has done its work once the recovery completes — but its
-        # clear is a per-attempt CAS (#534 r11): the write carries
-        # the exact attempt this pass read, and a replacement
-        # installed by another writer refuses it. The finish is then
-        # retried without the clear: the marker and the settle land,
-        # and the replacement attempt stands for its own writer.
+        # has done its work once the recovery completes — but the
+        # recovery may clear only the attempt its marker binds
+        # (#534 r12). The marker records the attempt it was written
+        # under — the exact attempt, or an explicit absence — and
+        # the clear is a per-attempt CAS on THAT attempt: in r11
+        # the guard was built from whichever attempt this pass
+        # happened to read, so a replacement installed before the
+        # recovery — a new claim on a re-pinned approval — matched
+        # the guard by construction and was cleared together with
+        # the old marker, erased by a recovery it never belonged
+        # to. Now a standing attempt that is not the marker's own
+        # is never cleared: the finish proceeds without the clear,
+        # and the replacement stands for its own writer. A recorded
+        # absence binds exactly too — the clear is a no-op only
+        # while no attempt stands, and one installed during the
+        # finish itself refuses the guarded write and is preserved
+        # by the retry without the clear. A marker recorded before
+        # the binding existed names no attempt, so it clears none:
+        # what cannot be proven to be the marker's own is never
+        # erased on its say-so.
         standing = _dossier_extra(decision).get(ATTEMPT_KEY)
-        attempt_guard = {ATTEMPT_KEY: standing} if isinstance(standing, dict) else None
+        attempt_guard: dict[str, Any] | None = None
+        also_clear: tuple[str, ...] = ()
+        if "attempt" in key:
+            bound_attempt = key.get("attempt")
+            if isinstance(bound_attempt, dict) and standing == bound_attempt:
+                attempt_guard = {ATTEMPT_KEY: standing}
+                also_clear = (ATTEMPT_KEY,)
+            elif bound_attempt is None and standing is None:
+                attempt_guard = {ATTEMPT_KEY: None}
+                also_clear = (ATTEMPT_KEY,)
         done = decision_store.settle_marked(
             decision.id,
             mark_key=RECONCILE_KEY,
@@ -2824,7 +2958,7 @@ def _reconcile_merged_dossier(
             origin_status=origin,
             target_status=settle_target,
             reason=recorded_reason if settle_target is not None else None,
-            also_clear=(ATTEMPT_KEY,),
+            also_clear=also_clear,
             expect_extra=attempt_guard,
         )
         if done is None and attempt_guard is not None:
@@ -2858,7 +2992,22 @@ def _reconcile_merged_dossier(
         if not complete_recovery():
             return False
         if recorded_reason in (MERGE_CAUSE_UNKNOWN, MERGE_CAUSE_UNKNOWN_LONG):
-            _mark_attempt_unknown(decision_store, decision)
+            # The trace restored is the marker's own attempt (#534
+            # r12): when the marker binds an attempt, only that
+            # attempt — still standing as this pass read it — is
+            # annotated. An attempt that is not the marker's own (a
+            # replacement claim on a re-pinned approval) is never
+            # rewritten by this recovery, and a recorded absence has
+            # no attempt to restore. A legacy marker binds nothing,
+            # so the attempt this pass read is the only candidate,
+            # exactly as before the binding existed.
+            copy_attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+            if "attempt" in key:
+                bound_attempt = key.get("attempt")
+                if isinstance(bound_attempt, dict) and copy_attempt == bound_attempt:
+                    _mark_attempt_unknown(decision_store, decision)
+            elif isinstance(copy_attempt, dict):
+                _mark_attempt_unknown(decision_store, decision)
         return True
 
     def superseded(reason: str) -> DossierSweepOutcome:

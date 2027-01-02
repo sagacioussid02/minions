@@ -307,6 +307,7 @@ class PostgresDecisionStore:
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Finish a marked recovery in one conditional write (#534 r8).
 
@@ -338,6 +339,10 @@ class PostgresDecisionStore:
             if (d.model_extra or {}).get(mark_key) != expect_mark:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r12),
+                # absent-vs-present included, in the same locked step.
                 return None
             if expect_extra is not None and any(
                 (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
@@ -452,6 +457,7 @@ class PostgresDecisionStore:
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
         expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Settle a record in one conditional write, guarded by its
         current status (#534 r9).
@@ -479,6 +485,10 @@ class PostgresDecisionStore:
                 return None
             d = _decision_from_row(*row)
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r12),
+                # absent-vs-present included, in the same locked step.
                 return None
             if expect_extra is not None and any(
                 (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
