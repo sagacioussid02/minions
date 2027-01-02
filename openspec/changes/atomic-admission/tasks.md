@@ -32,7 +32,12 @@ any widening of who may spend, or how much, is a separate approval.
   is an owner-approved policy act, recorded as such; an
   unprovisioned key's bound stands UNCONFIGURED — failing closed
   only once that bound is activated for enforcement, and evaluated
-  in shadow only (never refusing an admission) until then.
+  in shadow only (never refusing an admission) until then. The
+  registry also records each bound's activation state, versioned
+  with the registry: shadow-only applies only to a bound whose
+  recorded activation state affirmatively reads inactive — a
+  missing or unreadable activation record is activation-unknown
+  and refuses like an enforced bound, never an inferred off.
   Reconciled against `budget.evaluate()`
   and the web route; display-only figures recorded as display-only.
   Each bound is registered at the scope it has today — the global
@@ -63,7 +68,12 @@ any widening of who may spend, or how much, is a separate approval.
   digest, conservative size and bound vector — computed and recorded
   **in a separate shadow record**, while the existing paths still
   decide. Shadow writes no hold, is counted by nothing, and costs
-  nothing. Shadow disagreements are logged with both verdicts. A
+  nothing. Shadow disagreements are logged with both verdicts.
+  Each bound's activation state is read in the same transaction:
+  an activation-unknown bound refuses by name rather than
+  shadowing, and an affirmatively inactive bound whose shadow
+  aggregate cannot be read is logged in the shadow record as
+  unknown. A
   scope on the JSON hold store is refused by name. Medium-high
   risk.
 - [ ] **5. Adversarial verification on real Postgres.** The fixture
@@ -91,10 +101,13 @@ any widening of who may spend, or how much, is a separate approval.
   and a failed write marks the hold `unknown`. Enforcement applies
   per bound, only to bounds task 5a shows as fenced for the chat
   cohort. Activating chat enforcement does not activate the provider
-  bound: while that bound is not yet activated, an UNCONFIGURED
+  bound: while that bound is affirmatively not yet activated, an UNCONFIGURED
   provider key is evaluated in shadow only and never refuses a chat
   admission — the fail-closed rule for an unconfigured key starts
-  only when the provider bound itself is activated. The #835 429/503 answers are unchanged. **[Sidd: the
+  only when the provider bound itself is activated. An activation
+  state that cannot be read for an applicable bound answers with
+  the same distinct 503 as an unreadable aggregate — never shadow,
+  never an inferred off. The #835 429/503 answers are unchanged. **[Sidd: the
   enforcement flip for the chat surface is yours to approve.]**
   Medium-high risk.
 - [ ] **7. Enforce for crew calls (A1).** `reserved()` and its
@@ -191,12 +204,19 @@ any widening of who may spend, or how much, is a separate approval.
   and settled figures unchanged from the deciding paths, and no
   double reservation; a bound the coverage map shows as shared with
   an unfenced writer stays unenforced;
-- an UNCONFIGURED provider bound that is not yet activated, under
+- an UNCONFIGURED provider bound that is affirmatively not yet activated, under
   web-first chat enforcement: the provider verdict is recorded in
   shadow only and a chat reply passing every enforced bound is
   admitted, never refused for the provider bound; the same key,
   after the provider bound is activated, is refused naming the
   provider bound as unconfigured;
+- an enforced bound whose recorded activation state is missing or
+  unreadable at admission: the admission is refused before dispatch
+  (web chat: the distinct 503), no hold is written, and the bound
+  is not shadow-evaluated as a substitute; an affirmatively
+  inactive provider bound whose shadow aggregate cannot be read:
+  the shadow record marks its verdict unknown and a chat reply
+  passing every enforced bound is still admitted;
 - spend under two different provider keys, and a fallback from one
   key to the other: each step counts against its own key's provider
   bound; an attempt whose key identity cannot be established is

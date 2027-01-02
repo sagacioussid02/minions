@@ -43,11 +43,19 @@ provider account/key identity for the primary **and** each fallback,
 identified by a non-secret key id (never the raw secret); the cap
 value and a registry version; and the window rule. A cap that is
 null, missing or malformed refuses admission (fail closed) once
-its bound is enforced — a not-yet-activated bound, the
-UNCONFIGURED provider bound included, is shadow-only until
-activation (see the Provider row and "Phasing"); a bound
+its bound is enforced — a bound whose recorded activation state
+affirmatively reads inactive, the UNCONFIGURED provider bound
+included, is shadow-only until activation (see the Provider row
+and "Phasing"); a bound
 is unlimited only when the registry records it as explicitly
-unlimited — unlimited is never inferred from absence.
+unlimited — unlimited is never inferred from absence. Activation
+is itself a recorded registry state, read in the admission
+transaction: shadow-only is never inferred from a missing or
+unreadable activation record. A bound whose activation state
+cannot be established from the current registry version is
+**activation-unknown** and refuses admission like an enforced
+bound, naming itself, before any dispatch — it is not treated as
+inactive and is not shadow-evaluated as a substitute.
 
 | Bound | Cap source today | Window | Counts |
 |---|---|---|---|
@@ -58,7 +66,7 @@ unlimited — unlimited is never inferred from absence.
 | Launch per-sprint share | launch per-sprint share/held figures read by `budget.evaluate()` | per sprint | the sprint's effective spend + its live holds, against its share of the launch total |
 | Operator | operator daily cap setting (launch `operator_cap`) | UTC day | effective spend of the operator's cohort + its live holds |
 | Global | `MINIONS_AGENT_CHAT_GLOBAL_DAILY_BUDGET_USD` (web) | UTC day | effective spend of every tenant's `surface = 'agent_chat'` rows — all tenants, all key identities, no key filter and no crew rows, exactly as `agentChatSpendTodayAllTenants()` sums them today — plus the live holds charged against this bound |
-| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id (provisioning that setting is an owner-approved policy act — see below). Until such a setting exists for a key, that key's provider bound is UNCONFIGURED. Once that bound is ACTIVATED for enforcement, admissions under the unconfigured key fail closed; while the bound is not yet activated, it is evaluated in shadow only and never refuses an admission (see "Phasing") | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
+| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id (provisioning that setting is an owner-approved policy act — see below). Until such a setting exists for a key, that key's provider bound is UNCONFIGURED. Once that bound is ACTIVATED for enforcement, admissions under the unconfigured key fail closed; while the bound is affirmatively recorded as not yet activated, it is evaluated in shadow only and never refuses an admission (see "Phasing") | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
 
 Two scope widenings were proposed by an earlier draft and are **not**
 corrections this change may make on its own: the global bound today
@@ -123,7 +131,11 @@ interacts with actual ledger timestamps is specified under
 2. For each applicable bound, compute committed with the shared rule
    in one statement per bound (the `committed_in` shape: ledger sum
    plus live-holds sum, one snapshot per statement, all inside the one
-   transaction).
+   transaction). Each bound's activation state is read from the
+   registry in the same transaction: a bound affirmatively recorded
+   inactive is evaluated for the shadow record only ("Phasing"), and
+   a bound whose activation state cannot be established refuses
+   under step 3 like an enforced bound whose figure cannot be read.
 3. If any bound's headroom is below the size, refuse with a
    `BudgetExhaustedError` naming that bound, its cap, its committed
    figure and the amount asked. Nothing is written.
@@ -456,16 +468,33 @@ a fact being transcribed; until it is approved and recorded, that
 key's provider bound is UNCONFIGURED. Activation is what makes an
 UNCONFIGURED bound refuse: once the provider bound is activated
 for enforcement, admissions under an unconfigured key fail closed;
-while the bound is not yet activated, its verdict is computed and
+while the bound is affirmatively recorded as not yet activated, its verdict is computed and
 recorded in shadow only and it never refuses an admission that the
 enforced bounds admit — activating enforcement for other bounds
 (for example web-chat-first enforcement of the chat bounds) does
-not by itself activate the provider bound.
+not by itself activate the provider bound. Activation state is
+part of the registry record for each bound and is read
+affirmatively in the admission transaction (A1): a bound is
+shadow-only only when that record reads inactive under the
+current registry version. A missing or unreadable activation
+record makes the bound activation-unknown, and an
+activation-unknown bound refuses like an enforced one (see
+"Failure behavior"); an affirmatively inactive bound whose shadow
+aggregate cannot be read is recorded in the shadow record as
+unknown and never refuses (see "Phasing").
 
 ## Failure behavior
 
 - A bound that cannot be computed refuses the admission and names
   itself; nothing is admitted on a partial vector.
+- A bound whose activation state cannot be established from the
+  current registry version refuses the admission and names itself,
+  before any dispatch (on the web path, the distinct 503
+  unavailable answer of A5); it is never treated as inactive and
+  never shadow-evaluated as a substitute. An affirmatively
+  inactive bound whose shadow aggregate cannot be read is not a
+  failure: its shadow verdict is recorded as unknown and the
+  admission proceeds on the enforced bounds.
 - A refusal writes nothing: no hold, no partial reservation.
 - A crash after admission but before any step's pre-send marker
   leaves an `open` hold with no possibly-sent step; the attempt's
@@ -493,19 +522,29 @@ not by itself activate the provider bound.
   compared against what the old paths did; a disagreement is a defect
   in this design or in the old path, and is settled before
   enforcement.
-- **A not-yet-activated bound never refuses, even when it is
-  UNCONFIGURED.** Enforcement activates per bound, not per surface
-  or per change. A provider bound that has not been activated —
-  including one whose key has no recorded limit and so stands
-  UNCONFIGURED — is evaluated in shadow only: its verdict and bound
-  vector are recorded in the shadow record, and it never refuses an
-  admission decided by the bounds that are enforced. In particular,
+- **A bound affirmatively recorded as not yet activated never
+  refuses, even when it is UNCONFIGURED.** Enforcement activates
+  per bound, not per surface or per change. A provider bound whose
+  activation record reads inactive — including one whose key has
+  no recorded limit and so stands UNCONFIGURED — is evaluated in
+  shadow only: its verdict and bound vector are recorded in the
+  shadow record, and it never refuses an admission decided by the
+  bounds that are enforced. Shadow-only is a recorded state, not a
+  default: it applies only when the bound's activation record
+  affirmatively reads inactive under the current registry version.
+  If that record is missing or unreadable, the bound is
+  activation-unknown and refuses like an enforced bound (A7,
+  "Failure behavior") — a failed activation read never turns an
+  enforced cap into a shadow. And when an affirmatively inactive
+  bound's shadow aggregate itself cannot be read, the shadow
+  record marks that bound's verdict unknown; the admission is
+  still decided by the enforced bounds alone. In particular,
   web-chat-first enforcement does not activate the provider bound:
-  while that bound is unconfigured and not yet activated, a chat
-  admission that passes every enforced bound is admitted, not
-  refused for the provider bound. The fail-closed rule for an
-  unconfigured key applies only from the moment its provider bound
-  is activated for enforcement.
+  while that bound is unconfigured and affirmatively not yet
+  activated, a chat admission that passes every enforced bound is
+  admitted, not refused for the provider bound. The fail-closed
+  rule for an unconfigured key applies only from the moment its
+  provider bound is activated for enforcement.
 - **Enforcement is per bound, and only over a fenced cohort.** A
   bound may be enforced only when every writer sharing it either
   admits through the one admission (with the dispatch fence), or is

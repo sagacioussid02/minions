@@ -80,7 +80,16 @@ until it is approved and recorded, that key's provider bound SHALL
 stand UNCONFIGURED. An UNCONFIGURED provider bound SHALL fail
 closed only once that bound is ACTIVATED for enforcement; while
 the bound is not yet activated, it SHALL be evaluated in shadow
-only and SHALL NOT refuse an admission.
+only and SHALL NOT refuse an admission. A bound SHALL be treated
+as not yet activated only when its activation state, recorded per
+bound in the registry, affirmatively reads inactive under the
+current registry version; shadow-only SHALL NOT be inferred from
+a missing or unreadable activation record. A bound whose
+activation state is missing or unreadable SHALL be
+activation-unknown and SHALL refuse admission like an enforced
+bound — naming itself, before any dispatch, and on the web chat
+path with the distinct unverifiable (503) answer — and SHALL NOT
+be evaluated in shadow as a substitute.
 
 #### Scenario: A provider cap is not configured, and the bound is activated
 - **WHEN** the provider bound has been activated for enforcement and
@@ -102,6 +111,16 @@ only and SHALL NOT refuse an admission.
 - **WHEN** an enforced bound's recorded cap cannot be read as a number
 - **THEN** admissions against that bound are refused, never admitted
   as though the bound were unlimited
+
+#### Scenario: Activation state unreadable for a required bound
+- **WHEN** admission is requested and an applicable bound's recorded
+  activation state is missing or cannot be read from the current
+  registry version
+- **THEN** the admission is refused before any dispatch, naming
+  that bound — on the web chat path, the distinct
+  unverifiable-spend (503) answer — no hold is written, and the
+  bound is not evaluated in shadow as a substitute: a failed
+  activation read never turns an enforced cap into a shadow
 
 ### Requirement: A bound's scope changes only by approved migration
 A bound SHALL be enforced at exactly the scope it has today until a
@@ -497,12 +516,18 @@ drained, or is provably isolated behind its own separately
 authorized cap and key identity; a bound shared with an unfenced
 writer — including a scope on the JSON hold store or a path writing
 the ledger directly — SHALL stay unenforced, and no mixed-version
-path SHALL widen the headroom a bound appears to have. A bound that
-is not yet activated for enforcement SHALL be evaluated in shadow
-only and SHALL NOT refuse an admission, whatever its state —
-including a provider bound that stands UNCONFIGURED because its key
-has no recorded limit; activating enforcement for one bound or
-surface SHALL NOT by itself activate another bound. Each
+path SHALL widen the headroom a bound appears to have. A bound
+affirmatively recorded as not yet activated for enforcement SHALL
+be evaluated in shadow only and SHALL NOT refuse an admission,
+whatever its cap state — including a provider bound that stands
+UNCONFIGURED because its key has no recorded limit; activating
+enforcement for one bound or surface SHALL NOT by itself activate
+another bound. Shadow-only SHALL apply only on that affirmative
+record: a bound whose activation state is missing or unreadable is
+activation-unknown and refuses under the registry requirement,
+never shadow. A shadow evaluation whose aggregate cannot be read
+SHALL be recorded in the shadow record as unknown and SHALL NOT
+refuse the admission. Each
 activation, migration and cap-scope change SHALL be separately
 owner-approved, and #752's paid concurrency SHALL stay dark.
 
@@ -540,6 +565,15 @@ owner-approved, and #752's paid concurrency SHALL stay dark.
   for the unconfigured provider bound. Only once the provider
   bound itself is activated does an unconfigured key under it
   fail closed
+
+#### Scenario: A shadow-only bound's unreadable aggregate is logged as unknown
+- **WHEN** a provider bound is affirmatively recorded as not yet
+  activated for enforcement, and its shadow aggregate cannot be
+  read
+- **THEN** the shadow record marks that bound's verdict unknown,
+  and the admission is admitted or refused solely by the enforced
+  bounds: the known-inactive provider bound does not block the
+  reply
 
 ### Requirement: Windows are pinned at admission, and exposure carries over
 Each admission SHALL capture one instant, in UTC, and charge the
