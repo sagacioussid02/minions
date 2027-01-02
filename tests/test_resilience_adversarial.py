@@ -140,18 +140,18 @@ REQ = (("ci.yml", "tests"),)
 def test_render_never_claims_passing_without_full_pinned_success(
     checks: tuple[CheckFact, ...], required: tuple[tuple[str, str], ...] | None
 ) -> None:
-    text = render_picture(_pic(head_checks=checks, required_checks=required))
+    text = render_picture(_pic(head_checks=checks, required_checks=required), now=NOW)
     assert "passing" not in text.replace("not known to pass", "")
     assert "not known to pass" in text
 
 
 def test_render_passing_only_with_every_required_check_at_head() -> None:
-    text = render_picture(_pic(head_checks=(_chk(HEAD, "success"),), required_checks=REQ))
+    text = render_picture(_pic(head_checks=(_chk(HEAD, "success"),), required_checks=REQ), now=NOW)
     assert "required checks passing" in text
 
 
 def test_pr_with_no_checks_is_not_passing() -> None:
-    text = render_picture(_pic(open_prs=(_pr(5),), required_checks=REQ))
+    text = render_picture(_pic(open_prs=(_pr(5),), required_checks=REQ), now=NOW)
     assert "repo-1#5" in text and "not known to pass" in text
 
 
@@ -268,7 +268,7 @@ def test_exact_replay_is_one_observation() -> None:
 
 
 def test_render_distinguishes_same_number_in_two_repos() -> None:
-    text = render_picture(_pic(open_prs=(_pr(5), _pr(5, repo="repo-2"))))
+    text = render_picture(_pic(open_prs=(_pr(5), _pr(5, repo="repo-2"))), now=NOW)
     assert "repo-1#5" in text and "repo-2#5" in text
 
 
@@ -276,12 +276,124 @@ def test_render_refuses_a_foreign_concern() -> None:
     o = Observation("said_vs_did", "other", "p", None, "claim:c", ("x",), ("c",), "count", "r")
     foreign = Concern(ConcernKey("other", "p", None, "claim:c"), (o,))
     with pytest.raises(ValueError):
-        render_picture(_pic(), [foreign])
+        render_picture(_pic(), [foreign], now=NOW)
 
 
 def test_render_hides_private_ids_and_record_text() -> None:
     atts = tuple(_att(i) for i in range(3))
     p = _pic(attempts=atts, claims=(ClaimFact("c1", "x", "count", False, "secret token abc123"),))
-    text = render_picture(p, coalesce(detect_all(p, NOW)))
+    text = render_picture(p, coalesce(detect_all(p, NOW)), now=NOW)
     assert FID.key is not None and FID.key not in text
     assert "secret token" not in text
+
+
+# ---- r2 residuals: current attempts, PR-local policy, grace, lineage ---------------
+
+from minions.resilience.concerns import ConflictingObservationError  # noqa: E402
+
+
+def _at(conclusion: str, attempt: int, run: str = "r1", sha: str = HEAD) -> CheckFact:
+    return CheckFact(
+        sha, "ci.yml", "tests", conclusion, FID if conclusion == "failure" else None, run, attempt
+    )
+
+
+def test_newer_pending_attempt_is_not_passing() -> None:
+    p = _pic(head_checks=(_at("success", 1), _at("pending", 2)), required_checks=REQ)
+    text = render_picture(p, now=NOW)
+    assert "required checks passing" not in text and "not known to pass" in text
+
+
+def test_passed_rerun_is_not_a_default_head_failure() -> None:
+    pr = _pr(7)
+    pr = replace(pr, checks=(_chk(pr.head_sha, run="r7"),))
+    p = _pic(open_prs=(pr,), head_checks=(_at("failure", 1), _at("success", 2)))
+    assert correlated_failure(p, NOW) == []
+
+
+def test_unordered_attempts_are_ambiguous_not_optimistic() -> None:
+    p = _pic(head_checks=(_at("success", 0, "ra"), _at("failure", 0, "rb")), required_checks=REQ)
+    text = render_picture(p, now=NOW)
+    assert "passing" not in text.replace("not known to pass", "") and "FAILING" not in text
+    assert p.head_failure("ci.yml", "tests") is None
+
+
+def test_pr_never_borrows_the_default_branch_policy() -> None:
+    pr = _pr(9, repo="repo-2")
+    pr = replace(pr, checks=(_chk(pr.head_sha, "success"),), checks_read=ReadOutcome.COMPLETE)
+    text = render_picture(_pic(open_prs=(pr,), required_checks=REQ), now=NOW)
+    assert "repo-2#9" in text and "required checks unknown" in text
+
+
+def test_pr_with_its_own_policy_can_pass_and_partial_read_cannot() -> None:
+    pr = _pr(9)
+    ok = replace(
+        pr,
+        checks=(_chk(pr.head_sha, "success"),),
+        checks_read=ReadOutcome.COMPLETE,
+        required_checks=REQ,
+    )
+    assert "required checks passing" in render_picture(_pic(open_prs=(ok,)), now=NOW)
+    partial = replace(ok, checks_read=ReadOutcome.PARTIAL)
+    assert "required checks passing" not in render_picture(_pic(open_prs=(partial,)), now=NOW)
+
+
+def test_stale_picture_renders_historical_never_passing() -> None:
+    p = _pic(
+        head_checks=(_chk(HEAD, "success"),), required_checks=REQ, read_at=NOW - timedelta(days=3)
+    )
+    text = render_picture(p, now=NOW)
+    assert "HISTORICAL" in text and "required checks passing" not in text
+
+
+def test_due_work_is_a_miss_even_for_a_ten_hour_old_project() -> None:
+    p = _pic(onboarded_at=NOW - timedelta(hours=10), **DUE)
+    assert [o.label for o in detect_all(p, NOW)] == ["crew_failure"]
+
+
+def _o(
+    detector: str, repo: str | None, cause: str, evidence: tuple[str, ...], **kw: object
+) -> Observation:
+    base: dict[str, object] = {"items": ("order-1",), "label": "repeat", "reason": "r"}
+    base.update(kw)
+    return Observation(detector, "t", "p", repo, cause, evidence=evidence, **base)  # type: ignore[arg-type]
+
+
+def test_no_progress_of_another_repo_never_joins_a_failure() -> None:
+    fail = _o("same_failure", "repo-1", "failure:k", ("a1", "a2", "a3"))
+    np = _o(
+        "no_progress", "repo-2", "no_progress:crew_failure", ("picture:g",), label="crew_failure"
+    )
+    assert len(coalesce([fail, np])) == 2
+
+
+def test_no_progress_of_the_same_repo_links_on_its_items() -> None:
+    fail = _o("same_failure", "repo-1", "failure:k", ("a1", "a2", "a3"))
+    np = _o(
+        "no_progress", "repo-1", "no_progress:crew_failure", ("picture:g",), label="crew_failure"
+    )
+    (c,) = coalesce([fail, np])
+    assert c.detectors == ("no_progress", "same_failure")
+
+
+def test_nested_foreign_observation_is_refused() -> None:
+    foreign = Observation(
+        "said_vs_did", "other", "p", None, "claim:c", ("x",), ("c",), "count", "r"
+    )
+    with pytest.raises(ValueError):
+        Concern(ConcernKey("t", "p", None, "claim:c"), (foreign,))
+
+
+def test_evidence_order_is_canonical_and_conflicts_refused() -> None:
+    a = _o("same_failure", "repo-1", "failure:k", ("a1", "a2", "a3"))
+    b = _o("same_failure", "repo-1", "failure:k", ("a3", "a1", "a2"))
+    (c,) = coalesce([a, b])
+    assert len(c.observations) == 1
+    bad = _o("same_failure", "repo-1", "failure:k", ("a1", "a2", "a3"), label="unknown")
+    with pytest.raises(ConflictingObservationError):
+        coalesce([a, bad])
+
+
+def test_observation_without_evidence_is_refused() -> None:
+    with pytest.raises(ValueError):
+        _o("same_failure", "repo-1", "failure:k", ("", " "))

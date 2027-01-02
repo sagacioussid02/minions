@@ -46,6 +46,7 @@ class CheckFact:
     conclusion: str  # success | failure | pending | neutral | skipped | ...
     failure: FailureId | None = None
     run_id: str = ""  # the pinned check run / workflow run receipt; "" = not pinned
+    attempt: int = 0  # the run's attempt number; 0 = not known
 
     @property
     def pinned(self) -> bool:
@@ -64,6 +65,12 @@ class PrFact:
     order_id: str | None = None
     approved_by_crew: bool = False
     files_read: ReadOutcome = ReadOutcome.COMPLETE
+    # How this PR's checks were read, and its own base's required checks as
+    # (workflow, name); None = not known. Never borrowed from the default
+    # branch or another repository.
+    checks_read: ReadOutcome = ReadOutcome.NOT_CONFIGURED
+    required_checks: tuple[tuple[str, str], ...] | None = None
+    base_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,16 +152,39 @@ class ProjectPicture:
         return timedelta(0) <= now - self.read_at <= max_age
 
     def head_failure(self, workflow: str, name: str) -> CheckFact | None:
-        """A pinned failing check at the exact current default head."""
+        """The current attempt of a pinned check at the exact default head,
+        when that attempt failed. A rerun that passed, or an ambiguous
+        current attempt, is not a failure."""
         if self.head_checks_read is not ReadOutcome.COMPLETE or not self.head_sha:
             return None
-        for c in self.head_checks:
-            if (
-                c.workflow == workflow
-                and c.name == name
-                and c.conclusion == "failure"
-                and c.pinned
-                and c.sha == self.head_sha
-            ):
-                return c
-        return None
+        cur = current_checks(self.head_checks, self.head_sha).get((workflow, name))
+        return cur if cur is not None and cur.conclusion == "failure" else None
+
+
+AMBIGUOUS = "ambiguous"
+
+
+def current_checks(checks: tuple[CheckFact, ...], head: str) -> dict[tuple[str, str], CheckFact]:
+    """The current attempt per (workflow, name) among pinned checks at
+    ``head``: the single highest known attempt. Several runs with no
+    ordering, or a tie, give a check whose conclusion is ``ambiguous``."""
+    groups: dict[tuple[str, str], list[CheckFact]] = {}
+    for c in checks:
+        if c.pinned and c.sha == head:
+            groups.setdefault((c.workflow, c.name), []).append(c)
+    out: dict[tuple[str, str], CheckFact] = {}
+    for key, cs in groups.items():
+        runs = {(c.run_id, c.attempt): c for c in cs}
+        if len(runs) == 1:
+            out[key] = next(iter(runs.values()))
+            continue
+        top = max(c.attempt for c in runs.values())
+        best = [c for c in runs.values() if c.attempt == top]
+        if top > 0 and len(best) == 1:
+            out[key] = best[0]
+        else:
+            first = best[0]
+            out[key] = CheckFact(
+                first.sha, first.workflow, first.name, AMBIGUOUS, None, first.run_id
+            )
+    return out
