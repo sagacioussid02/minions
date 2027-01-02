@@ -9,7 +9,11 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from minions.approval.store import IMMUTABLE_PROPOSAL_FIELDS
+from minions.approval.store import (
+    IMMUTABLE_PROPOSAL_FIELDS,
+    NO_EXPECTATION,
+    tenant_matches,
+)
 from minions.db.connection import connect
 from minions.db.tolerant import parse_rows
 from minions.models.decision import Decision, DecisionStatus
@@ -290,3 +294,225 @@ class PostgresDecisionStore:
         d.resolved_reason = reason
         self.save(d)
         return d
+
+    def settle_marked(
+        self,
+        decision_id: UUID | str,
+        *,
+        mark_key: str,
+        expect_mark: object,
+        expect_tenant: str | None = None,
+        origin_status: DecisionStatus | None = None,
+        target_status: DecisionStatus | None = None,
+        reason: str | None = None,
+        also_clear: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
+    ) -> Decision | None:
+        """Finish a marked recovery in one conditional write (#534 r8).
+
+        Same contract as the file store's ``settle_marked``: the row is
+        read ``FOR UPDATE`` inside the transaction, so the marker and
+        status checks and the write are one step against any other
+        writer. The write lands only while the stored record still
+        carries ``mark_key`` with exactly ``expect_mark`` as its value
+        and the caller's tenant binds exactly — a missing tenant
+        matches only a missing tenant (#534 r9); under that guard the
+        record is settled to ``target_status`` with ``reason`` only if
+        it still stands at ``origin_status``, any other status — a
+        settle that already landed, a terminal owner answer — is
+        preserved exactly as stored, and the marker (and any
+        ``also_clear`` keys) is cleared in the same UPDATE (a payload
+        patch, never a whole-row write of a caller's stale copy).
+        Returns the finished record, or None — with nothing written —
+        when the guard does not hold.
+        """
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s FOR UPDATE",
+                (str(decision_id),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            d = _decision_from_row(*row)
+            if (d.model_extra or {}).get(mark_key) != expect_mark:
+                return None
+            if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r12),
+                # absent-vs-present included, in the same locked step.
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # The companion merge attempt this finish would clear
+                # was replaced by another writer (#534 r11): nothing
+                # is written, so the replacement claim stands.
+                return None
+            patch: dict[str, object] = {mark_key: None}
+            for key in also_clear:
+                patch[key] = None
+            if (
+                target_status is not None
+                and origin_status is not None
+                and d.status is origin_status
+            ):
+                d.status = target_status
+                d.resolved_at = datetime.now(UTC)
+                d.resolved_reason = reason
+                patch["status"] = target_status.value
+                patch["resolved_at"] = d.resolved_at.isoformat()
+                patch["resolved_reason"] = reason
+            cur.execute(
+                """
+                UPDATE decisions
+                SET status = %s, resolved_at = %s, payload = payload || %s
+                WHERE id = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (d.status.value, d.resolved_at, Jsonb(patch), str(decision_id)),
+            )
+            updated = cur.fetchone()
+        return _decision_from_row(*updated) if updated is not None else None
+
+    def patch_extra(
+        self,
+        decision_id: UUID | str,
+        changes: dict[str, object],
+        *,
+        expect_tenant: str | None,
+        expect_status: DecisionStatus | None = None,
+        expect_project: str | None = None,
+        expect_extra: dict[str, object] | None = None,
+        expect_absent: tuple[str, ...] = (),
+        expect_pr_url: object = NO_EXPECTATION,
+    ) -> Decision | None:
+        """Merge ``changes`` into a record's extras in one guarded
+        write (#534 r9).
+
+        Same contract as the file store's ``patch_extra``: the row is
+        read ``FOR UPDATE`` inside the transaction, the caller's
+        tenant must bind exactly (a missing tenant matches only a
+        missing tenant), and the write itself is a payload patch of
+        the extras alone — no other field is written back, so a
+        caller's stale copy can never undo a concurrent owner answer
+        or drop metadata another writer landed. Returns the patched
+        record, or None — with nothing written — when the record is
+        missing or the tenant does not bind.
+
+        The caller's expectations (#534 r10) — current status,
+        project, exact values of named extras, absence of named
+        extras — are checked against the row as read under the same
+        ``FOR UPDATE`` lock, so the check and the write are one step
+        against any other writer: the dossier merge attempt's
+        pre-send claim refuses, inside its own write, a record an
+        owner answer has already taken terminal."""
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s FOR UPDATE",
+                (str(decision_id),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            d = _decision_from_row(*row)
+            if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_status is not None and d.status is not expect_status:
+                return None
+            if expect_project is not None and d.project != expect_project:
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r11),
+                # absent-vs-present included, in the same locked step.
+                return None
+            extra = dict(d.model_extra or {})
+            if expect_extra is not None and any(
+                extra.get(key) != value for key, value in expect_extra.items()
+            ):
+                return None
+            if any(extra.get(key) is not None for key in expect_absent):
+                return None
+            cur.execute(
+                """
+                UPDATE decisions
+                SET payload = payload || %s
+                WHERE id = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (Jsonb(dict(changes)), str(decision_id)),
+            )
+            updated = cur.fetchone()
+        return _decision_from_row(*updated) if updated is not None else None
+
+    def settle_guarded(
+        self,
+        decision_id: UUID | str,
+        *,
+        expect_tenant: str | None,
+        origin_status: DecisionStatus,
+        target_status: DecisionStatus,
+        reason: str | None = None,
+        clear_keys: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
+    ) -> Decision | None:
+        """Settle a record in one conditional write, guarded by its
+        current status (#534 r9).
+
+        Same contract as the file store's ``settle_guarded``: the row
+        is read ``FOR UPDATE`` inside the transaction, so the tenant
+        and status checks and the write are one step against any other
+        writer. With the caller's tenant binding exactly (a missing
+        tenant matches only a missing tenant), the record is settled
+        to ``target_status`` with ``reason`` only while it still
+        stands at ``origin_status``; any other status — above all a
+        terminal owner answer that landed mid-pass — is preserved
+        exactly as stored, and ``clear_keys`` extras are cleared in
+        the same UPDATE (a payload patch, never a whole-row write of
+        a caller's stale copy). Returns the record as stored after
+        the write, or None — with nothing written — when the record
+        is missing or the tenant does not bind."""
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s FOR UPDATE",
+                (str(decision_id),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            d = _decision_from_row(*row)
+            if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r12),
+                # absent-vs-present included, in the same locked step.
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # The companion merge attempt this settle would clear
+                # was replaced by another writer (#534 r11): nothing
+                # is written, so the replacement claim stands.
+                return None
+            patch: dict[str, object] = dict.fromkeys(clear_keys)
+            if d.status is origin_status:
+                d.status = target_status
+                d.resolved_at = datetime.now(UTC)
+                d.resolved_reason = reason
+                patch["status"] = target_status.value
+                patch["resolved_at"] = d.resolved_at.isoformat()
+                patch["resolved_reason"] = reason
+            cur.execute(
+                """
+                UPDATE decisions
+                SET status = %s, resolved_at = %s, payload = payload || %s
+                WHERE id = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (d.status.value, d.resolved_at, Jsonb(patch), str(decision_id)),
+            )
+            updated = cur.fetchone()
+        return _decision_from_row(*updated) if updated is not None else None

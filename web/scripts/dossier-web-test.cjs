@@ -117,6 +117,46 @@ test("dossierState: honest words, no dates", () => {
   assert.match(dossier.dossierState({ ...d, status: "kept" }, null, null), /still uses/);
 });
 
+test("dossierState: a pending ask alone never claims the PR is open (#534)", () => {
+  const d = row("x", "pr_open", "2026-01-01T00:00:00Z");
+  const ask = { id: "1", status: "pending", blocked: null };
+  // No observation at all: unconfirmed, not open.
+  const unconfirmed = dossier.dossierState(d, ask, null);
+  assert.match(unconfirmed, /Waiting for you/);
+  assert.match(unconfirmed, /not confirmed/);
+  assert.doesNotMatch(unconfirmed, /pull request is open/);
+  // A fresh open observation earns the claim.
+  const fresh = { ...d, gh_pr_state: "open", last_synced_at: new Date().toISOString() };
+  assert.equal(
+    dossier.dossierState(fresh, ask, null),
+    "Waiting for you: GitHub confirms the pull request is open.",
+  );
+  // A stale open observation does not.
+  const stale = { ...d, gh_pr_state: "open", last_synced_at: "2020-01-01T00:00:00Z" };
+  assert.match(dossier.dossierState(stale, ask, null), /not confirmed/);
+});
+
+test("dossierPrStateLabel: verified, stale, terminal, unconfirmed (#534)", () => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  assert.equal(
+    dossier.dossierPrStateLabel("open", "2026-12-31T11:00:00Z", now),
+    "GitHub confirms this pull request is open.",
+  );
+  assert.match(dossier.dossierPrStateLabel("open", "2026-12-30T00:00:00Z", now), /stale/);
+  assert.match(dossier.dossierPrStateLabel("merged", "2026-12-31T11:00:00Z", now), /merged/);
+  assert.match(dossier.dossierPrStateLabel("closed", "2026-12-31T11:00:00Z", now), /closed/);
+  assert.match(dossier.dossierPrStateLabel(null, null, now), /Not confirmed on GitHub yet/);
+  assert.match(dossier.dossierPrStateLabel("open", null, now), /Not confirmed|stale/);
+});
+
+test("the decision page labels dossier state from the observation, not the rationale (#534)", () => {
+  const page = read("app/hq/decisions/[id]/page.tsx");
+  assert.match(page, /dossierPrStateLabel/);
+  assert.match(page, /gh_pr_state/);
+  assert.doesNotMatch(page, /Approving merges it as it stands now/);
+  assert.match(page, /Approving records your answer/);
+});
+
 test("the answer route: pending dossier_merge only, tenant-scoped, queues pr_review", () => {
   const src = read("app/api/decisions/[id]/dossier/route.ts");
   assert.match(src, /status = 'pending'/);

@@ -25,7 +25,79 @@ export type DossierRow = {
   markdown: string;
   pr_url: string | null;
   pr_number: number | null;
+  /** GitHub's lifecycle state as last observed by a sync/sweep, if ever. */
+  gh_pr_state?: string | null;
+  /** ISO stamp of that observation; absent means never confirmed. */
+  last_synced_at?: string | null;
 };
+
+/**
+ * The freshness bound for a GitHub observation of a dossier PR. Mirror of
+ * `PR_SYNC_FRESHNESS_MS` in lib/queries.ts (and `PR_SYNC_FRESHNESS_BOUND`
+ * in src/minions/sync.py): the sync sweeps run at least hourly, so an
+ * observation older than this is stale — shown as stale, never silently
+ * presented as current.
+ */
+export const DOSSIER_PR_FRESHNESS_MS = 3 * 3_600_000;
+
+/**
+ * The observation's stamp as epoch ms, or null when it cannot support any
+ * state claim at all (#534 r2): missing, unparseable, or in the future.
+ * An "open" record with no usable stamp is not a check that happened —
+ * it renders as unconfirmed, never as "last confirmed".
+ */
+export function dossierPrObservationMs(
+  lastSyncedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!lastSyncedAt) return null;
+  const t = new Date(lastSyncedAt).getTime();
+  return Number.isFinite(t) && t <= nowMs ? t : null;
+}
+
+/** True only when a fresh observation confirms the dossier PR open. */
+export function dossierPrConfirmedOpen(
+  ghState: string | null | undefined,
+  lastSyncedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (ghState !== "open") return false;
+  const t = dossierPrObservationMs(lastSyncedAt, nowMs);
+  return t !== null && nowMs - t <= DOSSIER_PR_FRESHNESS_MS;
+}
+
+const PR_UNCONFIRMED =
+  "Not confirmed on GitHub yet: no check has verified this pull request's current state.";
+
+/**
+ * The dossier PR's state in words, from the observation alone (#534):
+ * only a fresh "open" observation on a still-open draft may be called
+ * currently open; a stale one is named stale; an open observation whose
+ * draft has since settled locally is historical, not current; and any
+ * state without a usable observation stamp is unconfirmed rather than
+ * asserted (#534 r2).
+ */
+export function dossierPrStateLabel(
+  ghState: string | null | undefined,
+  lastSyncedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+  draftStatus?: DossierStatus | string | null,
+): string {
+  const t = dossierPrObservationMs(lastSyncedAt, nowMs);
+  if (t === null || !ghState) return PR_UNCONFIRMED;
+  if (ghState === "open") {
+    if (draftStatus != null && draftStatus !== "pr_open") {
+      return "GitHub confirmed this pull request open at the last check, but the dossier has since been settled in Minions — that check is historical, not a current state.";
+    }
+    return nowMs - t <= DOSSIER_PR_FRESHNESS_MS
+      ? "GitHub confirms this pull request is open."
+      : "GitHub last confirmed this pull request open, but that check is stale — its current state is unconfirmed.";
+  }
+  if (ghState === "merged") return "GitHub reports this pull request was merged.";
+  if (ghState === "closed") return "GitHub reports this pull request is closed.";
+  if (ghState === "nonexistent") return "GitHub reports this pull request no longer exists.";
+  return PR_UNCONFIRMED;
+}
 
 const SETTLED: DossierStatus[] = ["merged", "kept"];
 const VERIFIED: DossierStatus[] = ["drafted", "pr_open"];
@@ -166,7 +238,9 @@ export async function loadProjectDossier(
   const rows = (await db`
     SELECT id::text, status, generated_at, commit_sha, pr_url, pr_number,
            COALESCE(payload->>'crew_version', 'discoverer/v1') AS crew_version,
-           COALESCE(payload->>'markdown', '') AS markdown
+           COALESCE(payload->>'markdown', '') AS markdown,
+           payload->>'gh_pr_state' AS gh_pr_state,
+           payload->>'last_synced_at' AS last_synced_at
     FROM dossier_drafts
     WHERE tenant_id = ${tenantId}::uuid AND project = ${project.name}
     ORDER BY generated_at DESC
@@ -213,9 +287,18 @@ export function dossierState(d: DossierRow | null, ask: DossierAsk | null, analy
   }
   if (d.status === "merged") return "Merged into the repo.";
   if (d.status === "kept") return "You declined the pull request; the crew still uses this dossier.";
-  if (ask?.status === "pending") return "Waiting for you: the pull request is open.";
+  if (ask?.status === "pending") {
+    // #534: only a fresh GitHub observation may be called open; the ask
+    // alone proves the crew opened a PR, not its current state.
+    return dossierPrConfirmedOpen(d.gh_pr_state, d.last_synced_at)
+      ? "Waiting for you: GitHub confirms the pull request is open."
+      : "Waiting for you: the crew opened a pull request, but GitHub has not confirmed its current state.";
+  }
   if (ask?.status === "approved") {
     return ask.blocked ? `Approved, not merged: ${ask.blocked}` : "Approved; the crew merges it on its next pass.";
   }
-  return d.pr_url ? "The pull request is open." : "Kept in Minions; no pull request.";
+  if (!d.pr_url) return "Kept in Minions; no pull request.";
+  return dossierPrConfirmedOpen(d.gh_pr_state, d.last_synced_at)
+    ? "The pull request is open."
+    : "The crew opened a pull request; GitHub has not confirmed its current state.";
 }

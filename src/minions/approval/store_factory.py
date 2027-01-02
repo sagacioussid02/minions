@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
+from minions.approval.store import NO_EXPECTATION
 from minions.db.connection import has_database_url
 from minions.db.enforcement import guard_store_fallback
 from minions.models.decision import Decision, DecisionStatus
@@ -41,6 +42,44 @@ class DecisionStoreLike(Protocol):
     ) -> Decision | None: ...
     def mark_pending(
         self, decision_id: UUID | str, marks: dict[str, object]
+    ) -> Decision | None: ...
+    def settle_marked(
+        self,
+        decision_id: UUID | str,
+        *,
+        mark_key: str,
+        expect_mark: object,
+        expect_tenant: str | None = None,
+        origin_status: DecisionStatus | None = None,
+        target_status: DecisionStatus | None = None,
+        reason: str | None = None,
+        also_clear: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
+    ) -> Decision | None: ...
+    def patch_extra(
+        self,
+        decision_id: UUID | str,
+        changes: dict[str, object],
+        *,
+        expect_tenant: str | None,
+        expect_status: DecisionStatus | None = None,
+        expect_project: str | None = None,
+        expect_extra: dict[str, object] | None = None,
+        expect_absent: tuple[str, ...] = (),
+        expect_pr_url: object = NO_EXPECTATION,
+    ) -> Decision | None: ...
+    def settle_guarded(
+        self,
+        decision_id: UUID | str,
+        *,
+        expect_tenant: str | None,
+        origin_status: DecisionStatus,
+        target_status: DecisionStatus,
+        reason: str | None = None,
+        clear_keys: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None: ...
 
 

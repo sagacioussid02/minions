@@ -31,6 +31,8 @@ PR_NUMBER_KEY = "dossier_pr_number"
 HEAD_SHA_KEY = "dossier_head_sha"
 CLOSED_KEY = "dossier_pr_closed_at"
 BLOCKED_KEY = "dossier_merge_blocked"
+RECONCILE_KEY = "dossier_merge_reconcile"
+ATTEMPT_KEY = "dossier_merge_attempt"
 SUPERSEDED = "superseded: a newer dossier or a new push is on the PR"
 
 
@@ -174,8 +176,10 @@ def ask_to_merge(
         summary=f"Merge the project dossier into {project}",
         rationale=(
             "The crew read the repo and wrote up what the project is for and how it is "
-            "built. The pull request is open; approving merges it as it stands now. "
-            "Declining closes it, and the crew still uses the dossier."
+            "built, and opened a pull request with the dossier at the head below. "
+            "Approving records your answer; the crew merges it on its next pass, only "
+            "if the head has not moved. Declining closes it, and the crew still uses "
+            "the dossier."
         ),
         diff_or_plan="\n".join(
             [
