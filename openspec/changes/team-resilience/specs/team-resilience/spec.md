@@ -20,7 +20,7 @@ Every crew role that acts on a project SHALL read the same project picture, boun
 - **THEN** no fact, failure id, concern or hold crosses between them
 
 ### Requirement: Failure identity and counting
-The system SHALL identify a failure by a private, typed, complete failure id (source, pinned workflow and check, sorted full failing test ids) kept in tenant-scoped records, separate from the redacted public display key, and SHALL count unique durable attempts, not observations. A step or command fallback with no captured failing-test evidence SHALL be an unknown identity that never proves two failures are the same.
+The system SHALL identify a failure by a private, typed, complete failure id built from the relevant structured failure evidence (for example failing test node ids with the pinned workflow and check, a dependency resolver's conflicting package, ranges and platform, or a diagnostic code and subject), never from raw output or timing, kept in tenant-scoped records separate from the redacted public display key, and compared by one generic detector rather than a detector per failure kind. It SHALL count unique durable attempts, not observations. A failure with no structured cause evidence SHALL be an unknown identity that never proves two failures are the same.
 
 #### Scenario: One failure polled five times
 - **WHEN** one failing attempt is observed five times
@@ -31,15 +31,23 @@ The system SHALL identify a failure by a private, typed, complete failure id (so
 - **THEN** a `same_failure` observation is recorded
 
 #### Scenario: Fallback identity is unknown
-- **WHEN** two attempts fail in the same step with no captured failing-test evidence
+- **WHEN** two attempts fail in the same step with no structured cause evidence
 - **THEN** their identity is unknown and no `same_failure` observation is recorded from them
+
+#### Scenario: Repeated dependency conflict without tests
+- **WHEN** three unique install attempts fail with the same dependency conflict (same package, ranges and platform) and no test ids
+- **THEN** they share one private failure id and a `same_failure` observation is recorded
+
+#### Scenario: Different failure in the same step
+- **WHEN** one install attempt fails on a dependency conflict and another in the same step fails on a missing fixture
+- **THEN** their private failure ids differ
 
 #### Scenario: Distinct parameterized tests stay distinct
 - **WHEN** two attempts fail on different parameterized cases of one test function
 - **THEN** their private failure ids differ even if their redacted display keys match
 
 ### Requirement: Correlation is a hypothesis; matching is not causation
-The same pinned workflow and check failing with the same private failure id on a fresh read of the observed default head SHALL corroborate a shared failure only. The system SHALL state that the default branch caused a given PR's failure only when the PR's pinned evidence establishes it (its base includes the failing head, its diff does not touch the failing test or the code under it, and its failure matches) or when the PR's failure disappears after the default branch is fixed. Otherwise it SHALL keep a hypothesis, and no repair, close or main-cause framing SHALL rest on matching ids alone.
+The same pinned workflow and check failing with the same private failure id on a fresh read of the observed default head SHALL corroborate a shared failure only. The system SHALL state that the default branch caused a given PR's failure only when the PR's pinned evidence establishes it (its base includes the failing head, its diff does not touch the failing test or the code under it, and its failure matches) or by a controlled comparison (the PR's same pinned check on a verified comparable tree with only the base moved to the fixed head) or an independently traced artifact. A later pass after the PR's head, workflow, configuration or dependencies also changed SHALL be treated as correlation, not cause. Otherwise it SHALL keep a hypothesis, and no repair, close or main-cause framing SHALL rest on matching ids alone.
 
 #### Scenario: Same label, different workflow
 - **WHEN** two PRs fail checks with the same name from different workflows or bases, or the default-head read is stale
@@ -49,9 +57,13 @@ The same pinned workflow and check failing with the same private failure id on a
 - **WHEN** a PR changes a test that also fails on the default head for a different assertion
 - **THEN** a shared failure is corroborated but no main cause is asserted for that PR
 
-#### Scenario: Causation shown by the fix
-- **WHEN** the default branch's failure is fixed and the PR's matching failure disappears on its fresh retry
+#### Scenario: Causation shown by a controlled comparison
+- **WHEN** the PR's same pinned check, on its unchanged head, workflow and dependencies with only the base moved to the fixed default head, now passes
 - **THEN** the default branch is recorded as the cause of that PR's failure
+
+#### Scenario: A later pass with other changes
+- **WHEN** the PR passes after main's fix but its head, workflow or dependencies also changed
+- **THEN** no cause is recorded; the link stays a hypothesis
 
 ### Requirement: Detect by six shapes, with reasons
 The system SHALL detect with six shape detectors (no progress, same failure, correlated failure, said vs did, unconsumed owner input, churn), with no LLM. A failure the shapes do not see SHALL be treated as unknown, not as covered. `no_progress` SHALL classify why nothing shipped and SHALL separate crew failure from an overdue owner decision, an owner pause or hold, an explicit non-delivery goal or read-only onboarding, a budget or permission stop, verified-empty work, and stale or unreadable inputs. Delivery SHALL be judged against cadence and KPI evidence, not PR count.
@@ -119,7 +131,7 @@ Stage 1 SHALL record pictures, observations and concerns and show them in HQ and
 - **THEN** a `said_vs_did` observation is recorded in Stage 1
 
 ### Requirement: Scoped pause, never a freeze
-In Stage 2, an open corroborated concern SHALL hold only the overlapping repeat-spend path for its exact tenant, project, repo, order or PR, head and failure, enforced before dispatch through the existing claim and admission path. It SHALL NOT hold unrelated work, scheduled close or standup, read-only sync, owner receipts, hard-security notifications or the concern's own repair. A concern SHALL lift its own hold in a proof-gated recovery-release step, after its root repair is independently verified at the exact new head and before it clears, allowing each affected item one bounded fresh retry or read-only check through normal admission; an item still held by another concern SHALL stay held. A lease expiry, triage outage or budget pause SHALL record an owner-visible reason and hand the items to an existing bounded non-dispatching hold, and SHALL NOT start a retry known to fail without fresh proof or a fresh claim. A decline SHALL suppress the offer and the repeated spend on the failing path, SHALL NOT stop valid independent work, and SHALL NOT reset a known failing loop or re-ask an unchanged question.
+In Stage 2, an open corroborated concern SHALL hold only the overlapping repeat-spend path for its exact tenant, project, repo, order or PR, head and failure, enforced before dispatch through the existing claim and admission path. It SHALL NOT hold unrelated work, scheduled close or standup, read-only sync, owner receipts, hard-security notifications or the concern's own repair. A concern SHALL lift its own hold in a proof-gated recovery-release step, after its root repair is independently verified at the exact new head and before it clears, allowing each affected item one bounded fresh retry or read-only check through normal admission; an item still held by another concern SHALL stay held. A lease expiry, triage outage or budget pause SHALL record an owner-visible reason and hand the items to an existing bounded non-dispatching hold, and SHALL NOT start a retry known to fail: a fresh claim SHALL be necessary but not sufficient, and resuming SHALL also need new evidence or changed facts, or an explicitly bounded authorized diagnostic probe. A decline SHALL suppress the offer and the repeated spend on the failing path, SHALL NOT stop valid independent work, and SHALL NOT reset a known failing loop or re-ask an unchanged question.
 
 #### Scenario: Fix loops held under a main cause
 - **WHEN** a corroborated main-cause concern covers two PRs

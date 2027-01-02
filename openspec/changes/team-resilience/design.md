@@ -50,17 +50,23 @@ cohort shows those facts as `not_configured`, not as empty.
 observations: one failing PR polled five times is one failure.
 
 **Failure identity.** Two keys, kept apart:
-- a **private failure id**: typed and complete (source, workflow path, check,
-  sorted failing test node ids in full, step or command as fallback), stored
-  only in the tenant-scoped record;
+- a **private failure id**: typed and complete, built from the **relevant
+  structured failure evidence** the failing step reports, never from raw
+  output or timing. By evidence type, for example: a test failure is the
+  pinned workflow and check plus the sorted full failing node ids; a
+  dependency resolution failure is the conflicting package, the requested
+  ranges and the platform; a compiler or type error is its diagnostic code
+  and subject (file and symbol); a job failure is its typed failure kind and
+  step. These are typed receipts that one generic detector compares, not a
+  detector per failure kind. It is stored only in the tenant-scoped record;
 - a **public display key**: the existing redacted `incidents/signature.py`
   key, safe for the public issue. It truncates and collapses identifiers
   (distinct parameterized cases can merge, see #833), so it is never used to
   decide that two failures are the same.
 
-A step or command fallback with no captured failing-test evidence is an
-**unknown identity**: it can link observations for display but never proves
-two failures are the same.
+A failure with **no structured cause evidence** (only a step, a command or
+raw output) is an **unknown identity**: it can link observations for display
+but never proves two failures are the same.
 
 **Correlation is a hypothesis; matching is not causation.** A shared check
 *name* across PRs is a lead. The same pinned workflow and check failing with
@@ -70,8 +76,13 @@ caused a given PR's failure: a PR may change the same test or behaviour while
 main fails the same node for another reason. Causation for a PR is
 established only when QA compares that PR's pinned evidence (its base
 includes the failing default head, its diff does not touch the failing test
-or the code under it, and its failure output matches main's) or when the
-PR's failure disappears after main's failure is fixed. Until then the
+or the code under it, and its failure output matches main's) or by a
+controlled comparison: the PR's same pinned check re-run on a verified
+comparable tree (the same PR head and workflow configuration and dependency
+context, with only the base moved to the fixed default head), or an
+independently traced artifact. A PR that merely passes later, after its
+head, workflow, configuration or dependencies also changed, shows
+correlation, not cause. Until then the
 concern states a hypothesis, and no repair, close or main-cause framing is
 based on matching ids alone.
 
@@ -158,7 +169,7 @@ sync, owner receipts, hard-security notifications, and the concern's own
 repair.
 
 - **Overlap:** an item under several concerns is released only when every
-  holding concern resolves.
+  relevant hold on it has released.
 - **Release is proof-gated (no circular wait).** A concern's hold lifts in
   its own `recovery_release` step (D6), before the concern clears: once the
   root repair is independently verified at the exact new head, the concern
@@ -168,8 +179,11 @@ repair.
 - **Outage or expiry:** a lease expiry, triage outage or budget pause records
   an owner-visible reason and hands the affected items to an existing
   bounded, non-dispatching hold. It never freezes indefinitely, and it never
-  starts a retry known to fail: resuming needs fresh proof that the failure
-  is gone, or a fresh claim through admission.
+  starts a retry known to fail. A fresh claim through admission is necessary
+  but not sufficient: resuming also needs new evidence or changed facts (the
+  failure gone on a fresh read, a new head, a changed dependency), or an
+  explicitly bounded, authorized diagnostic probe. An unchanged red retry is
+  never spent.
 - **Decline:** the owner's no suppresses the offer and the repeated spend on
   the failing path. It does not stop valid independent work, does not reset
   the failing loop back to repeated spend, and an unchanged question is not
@@ -282,12 +296,15 @@ Negative and boundary fixtures (must open no concern unless stated):
 - a concurrent unlinked failure and an overdue deliverable → two concerns, never merged
 - an owner-paused project with an independent verified critical finding → no `no_progress` concern; the finding is recorded and shown, no action taken
 - a PR that changes the same test main fails for a different assertion → shared failure corroborated, no main cause asserted for that PR
-- a step/command fallback with no failing-test evidence → unknown identity, no `same_failure`
+- a failure with only a step or command and no structured cause → unknown identity, no `same_failure`
+- F1 with no test ids: the same dependency conflict (package, ranges, platform) on repeated attempts → `same_failure`; an unrelated missing-fixture failure in the same step → a different identity
+- a PR that passes after main's fix but whose head, workflow or dependencies also changed → no cause recorded; cause only from a controlled pinned-base comparison
 
 Stage 2 and 3 scenarios: no deadlock once main is green (the held PR gets
 its fresh retry); a second overlapping hold stays in place; expiry on an
-unchanged red failure spends nothing; a PR whose failure disappears after the
-main fix establishes causation; a duplicate owner answer or worker restart
+unchanged red failure spends nothing; a PR's same pinned check passing on a
+comparable tree with only the base moved to the fixed head establishes
+causation; a duplicate owner answer or worker restart
 yields one effect; a yes on an unsupported operation executes nothing;
 simultaneous detector and dispatch; duplicate restart; repair merged but main still red; stale check; declined and expired
 offers; owner answer after a new head or revoke; a forbidden close of a human
