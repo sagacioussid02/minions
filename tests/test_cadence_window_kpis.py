@@ -24,6 +24,7 @@ END = datetime(2027, 1, 2, 8, 0, tzinfo=UTC)
 START = END - timedelta(hours=1)
 CUT = END + timedelta(minutes=5)
 KEYS = ("ci_pass_rate", "ci_duration", "changes_with_tests", "rework_rate")
+UNIT = {"ci_pass_rate": "%", "ci_duration": "min", "changes_with_tests": "%", "rework_rate": "%"}
 
 
 def _src(start: datetime = START, **kw: Any) -> WindowSource:
@@ -33,7 +34,8 @@ def _src(start: datetime = START, **kw: Any) -> WindowSource:
 
 def _defs(min_samples: int) -> list[KpiDefinition]:
     return [
-        KpiDefinition(k, "v1", 90.0, "up", "%", min_samples, scope="repo:org/repo") for k in KEYS
+        KpiDefinition(k, "v1", 90.0, "up", UNIT[k], min_samples, scope="repo:org/repo")
+        for k in KEYS
     ]
 
 
@@ -291,3 +293,62 @@ def test_change_observed_before_merge_or_completion_is_unknown(field: str) -> No
 def test_blank_scope_or_negative_window_is_no_receipt(args: tuple[str, str, int]) -> None:
     with pytest.raises(ValueError):
         CutoffReceipt(*args, START, END, CUT, "wm", ("ev",))
+
+
+# ---- r4 probes: semantic units, conflicts grouped before selection --------------------
+
+
+def _dur(unit: str, target: float) -> KpiDefinition:
+    return KpiDefinition("ci_duration", "v1", target, "down", unit, 3, scope="repo:org/repo")
+
+
+def test_duration_is_reported_in_the_frozen_unit() -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)]  # 4-minute runs
+    sec = _dur("seconds", 120.0)
+    r = ci_readings(runs, SRC, [sec])["ci_duration"]
+    assert r.value == 240.0
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=1,
+        cutoff=SRC.cutoff,
+        floor=FloorResult("crew_ready", 0, 0, 0, 0, "met"),
+        definitions=[sec],
+        readings={"ci_duration": r},
+        items=[],
+    )
+    assert s.kpis[0].state is KpiState.MISSED
+    assert ci_readings(runs, SRC, [_dur("min", 5.0)])["ci_duration"].value == 4.0
+
+
+@pytest.mark.parametrize("unit", ["%", "hours", "", "ms"])
+def test_unsupported_unit_gets_no_reading(unit: str) -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)]
+    assert ci_readings(runs, SRC, [_dur(unit, 1.0)]) == {}
+    rate = KpiDefinition("ci_pass_rate", "v1", 90.0, "up", "ratio", 3, scope="repo:org/repo")
+    assert ci_readings(runs, SRC, [rate]) == {}
+
+
+def test_conflict_outside_the_window_still_makes_the_attempt_unknown() -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)]
+    late_end = END + timedelta(minutes=1)
+    runs.append(_ci(0, late_end, "failure", observed_at=late_end))  # same run+attempt as #0
+    assert ci_readings(runs, SRC, D3) == {}
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "skipped", "neutral"])
+def test_conflict_with_an_uncounted_conclusion_is_unknown(conclusion: str) -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)] + [_ci(0, _in(0), conclusion)]
+    assert ci_readings(runs, SRC, D3) == {}
+
+
+def test_late_receipt_after_cutoff_is_excluded_not_a_conflict() -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)]
+    runs.append(_ci(0, _in(0), "failure", observed_at=CUT + timedelta(minutes=1)))
+    r = ci_readings(runs, SRC, D3)["ci_pass_rate"]
+    assert r.samples == 3 and r.value == 100.0
+
+
+def test_different_attempts_are_not_a_conflict() -> None:
+    runs = [_ci(i, _in(i)) for i in range(3)] + [_ci(0, _in(0), "failure", attempt=2)]
+    assert ci_readings(runs, SRC, D3)["ci_pass_rate"].samples == 4

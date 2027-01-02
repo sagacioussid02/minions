@@ -172,8 +172,24 @@ def _reading(src: WindowSource, d: KpiDefinition, value: float | None,
     c = src.cutoff
     return KpiReading(
         c.tenant_id, c.project_id, c.window_index, c.receipt_id, d.key, d.version,
-        value, len(ids), ids, "computed", scope=src.scope, definition_digest=d.digest,
+        _scaled(d, value), len(ids), ids, "computed", scope=src.scope, definition_digest=d.digest,
     )  # fmt: skip
+
+
+# The units each formula can report in, with the factor from its native
+# unit (a percentage, or minutes for CI duration). A definition frozen in
+# any other unit gets no reading, so the snapshot records it as unknown
+# instead of judging a number in the wrong unit.
+SUPPORTED_UNITS: dict[str, dict[str, float]] = {
+    "ci_pass_rate": {"%": 1.0},
+    "ci_duration": {"min": 1.0, "minutes": 1.0, "s": 60.0, "seconds": 60.0},
+    "changes_with_tests": {"%": 1.0},
+    "rework_rate": {"%": 1.0},
+}
+
+
+def _scaled(d: KpiDefinition, value: float | None) -> float | None:
+    return None if value is None else value * SUPPORTED_UNITS[d.key][d.unit]
 
 
 def _ours(definitions: Iterable[KpiDefinition], src: WindowSource,
@@ -182,7 +198,12 @@ def _ours(definitions: Iterable[KpiDefinition], src: WindowSource,
     with two definitions is left out, so the snapshot records the conflict."""
     seen: dict[str, set[KpiDefinition]] = {}
     for d in definitions:
-        if d.key in keys and d.source == "computed" and d.scope == src.scope:
+        if (
+            d.key in keys
+            and d.source == "computed"
+            and d.scope == src.scope
+            and d.unit in SUPPORTED_UNITS.get(d.key, {})
+        ):
             seen.setdefault(d.key, set()).add(d)
     return {
         k: next(iter(v)) for k, v in seen.items() if len(v) == 1 and next(iter(v)).min_samples >= 1
@@ -190,7 +211,14 @@ def _ours(definitions: Iterable[KpiDefinition], src: WindowSource,
 
 
 def _ci_done(receipts: Iterable[CiRunReceipt], src: WindowSource) -> list[CiRunReceipt] | None:
-    """The window's CI samples, or None when any receipt is unprovable."""
+    """The window's CI samples, or None when any receipt is unprovable.
+
+    Every receipt for this repository observed by the cutoff is grouped by
+    its attempt first, so two different records for one attempt are a
+    conflict even when one of them falls outside the window or has a
+    conclusion that is not counted. Only then are the window and the
+    counted conclusions selected. A receipt observed after the cutoff is a
+    legitimate late arrival and is left out before grouping."""
     by_id: dict[str, CiRunReceipt] = {}
     for r in receipts:
         times = (r.completed_at, r.observed_at) + ((r.started_at,) if r.started_at else ())
@@ -206,15 +234,17 @@ def _ci_done(receipts: Iterable[CiRunReceipt], src: WindowSource) -> list[CiRunR
             return None  # a receipt from another scope: the source is mixed
         if r.repo.strip().lower() != src.repo.strip().lower():
             continue
-        if r.conclusion not in rules.COUNTED_CONCLUSIONS or not src.inside(r.completed_at):
-            continue
         if r.observed_at > src.cutoff_at:
             continue  # observed after the cutoff: never counted as on time
         prev = by_id.get(r.sample_id)
         if prev is not None and prev != r:
             return None
         by_id[r.sample_id] = r
-    return [by_id[k] for k in sorted(by_id)]
+    return [
+        by_id[k]
+        for k in sorted(by_id)
+        if by_id[k].conclusion in rules.COUNTED_CONCLUSIONS and src.inside(by_id[k].completed_at)
+    ]
 
 
 def ci_readings(receipts: Iterable[CiRunReceipt], src: WindowSource,
