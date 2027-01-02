@@ -439,12 +439,15 @@ def _stable_cause_text(text: str) -> str:
     ``Gate output:`` marker, and the output carries timings that change
     on every pass (``1 failed, 3 passed in 0.10s``) — keying on the raw
     reason made every pass a brand-new incident, so the follow-up bound
-    never bit and the owner was re-asked forever. The output is not
+    never bit and the owner was re-asked forever. The raw output is not
     identity: the cause is what failed (the step, the command, the
     verdict line before the marker), so the text is cut at the marker
     and any remaining durations and timestamps are normalized away.
     Distinct failures keep distinct text — a different failing step, a
-    different missing claim — and key differently.
+    different missing claim — and key differently. The output after the
+    marker is not discarded wholesale, though: the failing tests it
+    names ARE identity, drawn out separately by
+    :func:`_failing_test_ids` (#833 r7).
     """
     import re
 
@@ -462,6 +465,41 @@ def _stable_cause_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _failing_test_ids(*outputs: str | None) -> list[str]:
+    """The failing tests a gate's output names, as stable identities (#833 r7).
+
+    Cutting the cause text at ``Gate output:`` (r6) threw the output
+    away entirely, so two blocks from the same step and command whose
+    output named DIFFERENT failing tests — ``FAILED
+    tests/test_a.py::test_alpha`` vs ``FAILED
+    tests/test_b.py::test_beta`` — collapsed into one incident, and an
+    answered incident suppressed a materially changed failure. The
+    gate's short summary names each failed or errored test as
+    ``FAILED <node id> - <one-line summary>`` / ``ERROR <node id> -
+    ...``: the verdict and the node id are the identity, the summary
+    after them (assertion text, timings) is per-run noise. Sorted and
+    de-duplicated, so the order the summary lists the failures in, a
+    repeated line, and the run's timings cannot mint a new incident —
+    while a different failing test, or a second one joining the first,
+    keys differently. Output with no such lines (an unavailable capture,
+    a non-test gate) yields nothing, and the caller falls back to the
+    step and command.
+    """
+    import re
+
+    found: set[str] = set()
+    for output in outputs:
+        if not output:
+            continue
+        for line in output.splitlines():
+            match = re.match(r"(FAILED|ERROR)\s+(.+)", line.strip())
+            if match:
+                node_id = match.group(2).split(" - ", 1)[0].strip()
+                if node_id:
+                    found.add(f"{match.group(1)} {node_id}")
+    return sorted(found)
+
+
 def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
     """Stable key for WHAT stopped the run — the incident's other half.
 
@@ -475,12 +513,44 @@ def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
     reason at its first embedded ``"; "``, collapsing distinct claim
     failures into one incident, and keyed on raw gate output, so
     timing variance minted a new incident every pass).
+
+    A preflight block also keys on WHAT the gate failed (#833 r7): the
+    failing-test identities named in the gate output — carried by the
+    diagnostic's ``preflight output`` field and by the reason's own
+    ``Gate output:`` section — extracted by :func:`_failing_test_ids`.
+    When the output names no failing test (evidence unavailable, or a
+    gate with no test summary), the fallback is explicit: the
+    diagnostic's preflight step and command stand as their own segment
+    (with no diagnostic, the stabilized reason already names them).
     """
     import hashlib
     import re
 
     fields = _diagnostic_fields(diagnostic) if diagnostic else {}
-    segments = [f"reason: {_stable_cause_text(fields.get('reason') or reason)}"]
+    effective_reason = fields.get("reason") or reason
+    segments = [f"reason: {_stable_cause_text(effective_reason)}"]
+    gate_output = effective_reason.split("Gate output:", 1)
+    test_ids = _failing_test_ids(
+        fields.get("preflight output"),
+        gate_output[1] if len(gate_output) > 1 else None,
+    )
+    if test_ids:
+        segments.append("failing tests: " + ", ".join(test_ids))
+    else:
+        step = fields.get("preflight step")
+        command = fields.get("preflight command")
+        if step or command:
+            segments.append(
+                "preflight: "
+                + " / ".join(
+                    part
+                    for part in (
+                        re.sub(r"\s+", " ", step).strip() if step else "",
+                        re.sub(r"\s+", " ", command).strip() if command else "",
+                    )
+                    if part
+                )
+            )
     rejected = fields.get("rejected paths")
     if rejected:
         segments.append(f"rejected paths: {re.sub(r'\s+', ' ', rejected).strip()}")

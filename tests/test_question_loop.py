@@ -844,6 +844,79 @@ def test_cause_key_ignores_gate_output_timing() -> None:
     )
 
 
+def test_cause_key_keeps_distinct_failing_tests_apart() -> None:
+    """Dot r7 probe: r6 cut the cause text at 'Gate output:', so two
+    blocks whose gate output names DIFFERENT failing tests — same step,
+    same command, same exit shape — collapsed into one incident, and an
+    answered incident A silently suppressed the materially changed B.
+    The failing-test identities in the gate output are the cause; the
+    timings around them are not."""
+    from minions.scheduled.execute_approved import _guardrail_cause_key
+
+    def reason(failed_lines: str, timing: str) -> str:
+        return (
+            "preflight failed on step 'tests' after 2 correction attempts"
+            " — operator action required\n\nCommand: pytest -q\n"
+            f"Gate output:\n{failed_lines}\n3 passed in {timing}"
+        )
+
+    alpha = reason("FAILED tests/test_a.py::test_alpha - assert 1 == 2", "0.10s")
+    beta = reason("FAILED tests/test_b.py::test_beta - assert 3 == 4", "0.10s")
+    assert _guardrail_cause_key(alpha, None) != _guardrail_cause_key(beta, None)
+
+    # The same failing test at a different timing is still the same block.
+    alpha_later = reason("FAILED tests/test_a.py::test_alpha - assert 1 == 2", "0.20s")
+    assert _guardrail_cause_key(alpha, None) == _guardrail_cause_key(alpha_later, None)
+
+    # A second failing test joining the first is a changed failure too,
+    # and the order the summary lists them in is not identity.
+    both = reason(
+        "FAILED tests/test_a.py::test_alpha - assert 1 == 2\n"
+        "FAILED tests/test_b.py::test_beta - assert 3 == 4",
+        "0.10s",
+    )
+    both_reordered = reason(
+        "FAILED tests/test_b.py::test_beta - assert 3 == 4\n"
+        "FAILED tests/test_a.py::test_alpha - assert 1 == 2",
+        "0.30s",
+    )
+    assert _guardrail_cause_key(both, None) != _guardrail_cause_key(alpha, None)
+    assert _guardrail_cause_key(both, None) == _guardrail_cause_key(both_reordered, None)
+
+    # The diagnostic path: the tail also rides in the diagnostic's own
+    # 'preflight output' field, and the identities are read from there.
+    def diag(r: str, tail: str) -> str:
+        return (
+            f"project: p; decision: d; task: t (1); reason: {r}; "
+            "claims: unavailable — no claim violation was recorded for this run; "
+            "rejected paths: unavailable — no rejected path was recorded for this run; "
+            "preflight step: tests; preflight command: pytest -q; "
+            f"preflight output: {tail}"
+        )
+
+    tail_a = "FAILED tests/test_a.py::test_alpha - assert 1 == 2\n1 failed, 3 passed in 0.10s"
+    tail_b = "FAILED tests/test_b.py::test_beta - assert 3 == 4\n1 failed, 3 passed in 0.10s"
+    assert _guardrail_cause_key(alpha, diag(alpha, tail_a)) != _guardrail_cause_key(
+        beta, diag(beta, tail_b)
+    )
+    assert _guardrail_cause_key(alpha, diag(alpha, tail_a)) == _guardrail_cause_key(
+        alpha_later, diag(alpha_later, tail_a.replace("0.10s", "0.20s"))
+    )
+
+    # No parseable failing-test evidence (output unavailable): the stable
+    # step/command fallback still separates steps and ignores timings.
+    bare = (
+        "preflight failed on step 'tests' after 2 correction attempts"
+        " — operator action required\n\nCommand: pytest -q\n"
+        "Gate output:\nunavailable — no output was captured for this step"
+    )
+    bare_diag = diag(bare, "unavailable — no output was captured for this step")
+    other_step = bare.replace("step 'tests'", "step 'lint'")
+    assert _guardrail_cause_key(bare, bare_diag) != _guardrail_cause_key(
+        other_step, diag(other_step, "unavailable — no output was captured for this step")
+    )
+
+
 def test_append_context_if_live_guards_identity_and_state(tmp_path: Path) -> None:
     """The store contract under the filer: the append lands only on the
     addressed, still-live, still-unanswered row, and touches nothing but
