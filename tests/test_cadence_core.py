@@ -44,6 +44,7 @@ from minions.cadence import (
 )
 
 T0 = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+CUTOFF = datetime(2027, 1, 2, 9, 0, tzinfo=UTC)
 
 
 def _w(hours: int = 1) -> LogicalWindow:
@@ -51,7 +52,7 @@ def _w(hours: int = 1) -> LogicalWindow:
 
 
 def _auth(w: LogicalWindow, rev: str = "plan-r1") -> PlanAuthorization:
-    return PlanAuthorization(w.digest, rev, 1)
+    return PlanAuthorization(w.key, w.digest, rev, 1)
 
 
 # ---- windows ---------------------------------------------------------------------
@@ -139,7 +140,8 @@ def test_authorized_but_expired_never_blames_the_owner_or_starts() -> None:
 
 def test_authorization_for_another_window_does_not_start() -> None:
     w = _w()
-    other = PlanAuthorization(next_window(w, 1, "v1").digest, "r", 1)
+    nw = next_window(w, 1, "v1")
+    other = PlanAuthorization(nw.key, nw.digest, "r", 1)
     d = decide_start(w, T0 + timedelta(minutes=5), authorization=other)
     assert d.disposition is Disposition.PENDING
 
@@ -262,7 +264,7 @@ def _rd(
     ev = evidence if evidence is not None else tuple(f"{key}-run{i}" for i in range(samples))
     if source != "window" and evidence is None:
         ev = ()
-    return KpiReading("t", "p", 6, key, version, value, samples, ev, source, as_of)
+    return KpiReading("t", "p", 6, "ev-1", key, version, value, samples, ev, source, as_of)
 
 
 def _reads(ci: float | None = 95.0, samples: int = 5) -> dict[str, KpiReading]:
@@ -275,9 +277,11 @@ def _reads(ci: float | None = 95.0, samples: int = 5) -> dict[str, KpiReading]:
 
 def _items(seat2: str = "engineer@p#2", blockers: tuple[str, ...] = ()) -> list[SnapshotItem]:
     return [
-        SnapshotItem("w1", "finished", "seat", "engineer@p#1"),
-        SnapshotItem("w2", "finished", "seat", "engineer@p#1"),
-        SnapshotItem("w3", "carried", "seat", seat2, blockers=blockers),
+        SnapshotItem("w1", "finished", "seat", "engineer@p#1", assignment_receipt="roster-r1"),
+        SnapshotItem("w2", "finished", "seat", "engineer@p#1", assignment_receipt="roster-r1"),
+        SnapshotItem(
+            "w3", "carried", "seat", seat2, blockers=blockers, assignment_receipt="roster-r1"
+        ),
     ]
 
 
@@ -292,7 +296,7 @@ def _snap(
     reconstructed: bool = True,
 ) -> KpiSnapshot:
     bound = {
-        k: replace(r, tenant_id=tenant, window_index=window)
+        k: replace(r, tenant_id=tenant, window_index=window, cutoff_evidence=evidence)
         for k, r in (reads if reads is not None else _reads()).items()
     }
     return build_snapshot(
@@ -304,6 +308,7 @@ def _snap(
         definitions=defs if defs is not None else DEFS,
         readings=bound,
         items=items if items is not None else _items(),
+        cutoff_at=CUTOFF,
         reconstructed=reconstructed,
     )
 
@@ -323,7 +328,14 @@ def test_duplicate_item_counted_once_and_conflicts_refused() -> None:
     s = _snap(items=[*_items(), _items()[0]])
     assert s.planned == 3
     with pytest.raises(ValueError):
-        _snap(items=[*_items(), SnapshotItem("w1", "carried", "seat", "engineer@p#1")])
+        _snap(
+            items=[
+                *_items(),
+                SnapshotItem(
+                    "w1", "carried", "seat", "engineer@p#1", assignment_receipt="roster-r1"
+                ),
+            ]
+        )
 
 
 @pytest.mark.parametrize(("evidence", "reconstructed"), [("", True), ("ev", False)])
@@ -485,6 +497,7 @@ def test_reading_for_another_window_or_tenant_is_unknown() -> None:
         definitions=DEFS,
         readings=_reads(),  # bound to window 6
         items=_items(),
+        cutoff_at=CUTOFF,
     )
     assert {r.state for r in s.kpis} == {KpiState.UNKNOWN}
 
@@ -526,6 +539,7 @@ def test_contradictory_floor_is_unknown(floor: FloorResult) -> None:
         definitions=[],
         readings={},
         items=[],
+        cutoff_at=CUTOFF,
     )
     assert s.floor.verdict == "unknown"
 
@@ -536,10 +550,28 @@ def test_unverified_snapshot_is_not_authoritative() -> None:
 
 def test_ownership_history_is_in_the_record_and_digest() -> None:
     a = _snap(
-        items=[SnapshotItem("w3", "carried", "seat", "engineer@p#2", previous_seat="engineer@p#1")]
+        items=[
+            SnapshotItem(
+                "w3",
+                "carried",
+                "seat",
+                "engineer@p#2",
+                previous_seat="engineer@p#1",
+                assignment_receipt="roster-r1",
+            )
+        ]
     )
     b = _snap(
-        items=[SnapshotItem("w3", "carried", "seat", "engineer@p#2", previous_seat="engineer@p#3")]
+        items=[
+            SnapshotItem(
+                "w3",
+                "carried",
+                "seat",
+                "engineer@p#2",
+                previous_seat="engineer@p#3",
+                assignment_receipt="roster-r1",
+            )
+        ]
     )
     assert a.items[0].previous_seat == "engineer@p#1"
     assert a.snapshot_id != b.snapshot_id
@@ -577,3 +609,87 @@ def test_conflicting_snapshots_for_one_window_are_left_out() -> None:
 def test_unverified_windows_do_not_count() -> None:
     hist = [_snap(window=5, evidence=""), _snap(window=6)]
     assert repeat_carriers("t", "p", hist) == []
+
+
+# ---- r3 residuals ---------------------------------------------------------------------
+
+
+def test_window_digest_is_canonical_across_delimiters() -> None:
+    a = first_window("tenant|part", "project", T0, 1, "v1")
+    b = first_window("tenant", "part|project", T0, 1, "v1")
+    assert a.digest != b.digest
+    forged = PlanAuthorization(b.key, a.digest, "r", 1)
+    assert (
+        decide_start(b, T0 + timedelta(minutes=1), authorization=forged).disposition
+        is Disposition.PENDING
+    )
+
+
+def test_blank_plan_revision_answers_nothing() -> None:
+    s = _snap(_reads(70.0))
+    blank = ProposedPlan("", frozenset({"fix-flaky-suite"}), frozenset())
+    assert missing_responses(s, blank, [_resp(s, plan_revision="")]) == ["ci_pass_rate"]
+
+
+@pytest.mark.parametrize(
+    "floor",
+    [
+        FloorResult("typo", 2, 2, 0, 2, "met", ready_prs=("a", "b"), merged_prs=("a", "b")),  # type: ignore[arg-type]
+        FloorResult("crew_ready", 2, 2, 0, 2, "great", ready_prs=("a", "b"), merged_prs=("a", "b")),  # type: ignore[arg-type]
+    ],
+)
+def test_floor_enums_are_closed(floor: FloorResult) -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff_evidence="ev",
+        floor=floor,
+        definitions=[],
+        readings={},
+        items=[],
+        cutoff_at=CUTOFF,
+    )
+    assert s.floor.verdict == "unknown"
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        replace(_rd("ci_pass_rate", 95.0, 3), cutoff_evidence="ev-other"),
+        _rd("ci_pass_rate", 95.0, 3, evidence=("", " ", "  ")),
+        _rd("ci_pass_rate", 95.0, 3, source="owner_reported", as_of="2040-01-01T00:00:00Z"),
+    ],
+)
+def test_reading_must_match_cutoff_and_have_real_samples(reading: KpiReading) -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff_evidence="ev-1",
+        floor=FLOOR,
+        definitions=DEFS,
+        readings={"ci_pass_rate": reading},
+        items=_items(),
+        cutoff_at=CUTOFF,
+    )
+    assert _state(s, "ci_pass_rate") is KpiState.UNKNOWN
+
+
+def test_verified_never_claimed_item_gets_an_inert_reference() -> None:
+    out = references_at_close(
+        "t", "p", 6, [OpenItem("r", "held", "engineer@p#1", False, "", claimed=False)]
+    )
+    (ref,) = out.refs
+    assert ref.claim_id is None and out.conflicts == ()
+    assert not may_handoff(ref, _proof(old_claim_id="", old_claim_work_id="held"))
+
+
+def test_unknown_claim_state_is_a_conflict() -> None:
+    out = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False, "", claimed=None)])
+    assert out.refs == () and "claim state" in out.conflicts[0].reason
+
+
+def test_seat_without_assignment_receipt_is_unknown_ownership() -> None:
+    s = _snap(items=[SnapshotItem("w1", "carried", "seat", "engineer@p#9")])
+    assert s.seats == () and dict(s.unowned) == {"unknown": 1}

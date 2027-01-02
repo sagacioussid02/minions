@@ -75,6 +75,7 @@ class KpiReading:
     tenant_id: str
     project_id: str
     window_index: int
+    cutoff_evidence: str  # the cutoff evidence set the reading was taken against
     key: str
     definition_version: str
     value: float | None
@@ -161,19 +162,19 @@ class KpiSnapshot:
         return self.verified
 
 
-def _utc_time(s: str) -> bool:
+def _utc_time(s: str) -> datetime | None:
     try:
         t = datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:
-        return False
-    return t.tzinfo is not None and t.utcoffset() == timedelta(0)
+        return None
+    return t if t.tzinfo is not None and t.utcoffset() == timedelta(0) else None
 
 
 def _finite(x: float | None) -> bool:
     return x is not None and math.isfinite(x)
 
 
-def _row(d: KpiDefinition, r: KpiReading | None, verified: bool) -> KpiRow:
+def _row(d: KpiDefinition, r: KpiReading | None, verified: bool, cutoff_at: datetime) -> KpiRow:
     def mk(state: KpiState) -> KpiRow:
         return KpiRow(
             d.key,
@@ -199,10 +200,12 @@ def _row(d: KpiDefinition, r: KpiReading | None, verified: bool) -> KpiRow:
     if r is None or r.samples < 0 or r.definition_version != d.version:
         return mk(KpiState.UNKNOWN)
     if r.source == "window":
-        if len(r.evidence) != r.samples or len(set(r.evidence)) != r.samples:
+        ids = {e.strip() for e in r.evidence}
+        if "" in ids or len(r.evidence) != r.samples or len(ids) != r.samples:
             return mk(KpiState.UNKNOWN)
     elif r.source == "owner_reported":
-        if not _utc_time(r.as_of):
+        at = _utc_time(r.as_of)
+        if at is None or at > cutoff_at:
             return mk(KpiState.UNKNOWN)
     else:
         return mk(KpiState.UNKNOWN)
@@ -245,12 +248,15 @@ def build_snapshot(
     definitions: Sequence[KpiDefinition],
     readings: Mapping[str, KpiReading],
     items: Iterable[SnapshotItem],
+    cutoff_at: datetime,
     reconstructed: bool = True,
 ) -> KpiSnapshot:
     """``reconstructed`` is False for a recovery close whose cutoff evidence
     could not be rebuilt; an empty ``cutoff_evidence`` is the same."""
     if not tenant_id.strip() or not project_id.strip() or window_index < 0:
         raise ValueError("a snapshot needs its tenant, project and window")
+    if _utc_time(cutoff_at.isoformat()) is None:
+        raise ValueError("cutoff_at must be UTC-aware")
     verified = reconstructed and bool(cutoff_evidence.strip())
     by_key: dict[str, list[KpiDefinition]] = defaultdict(list)
     for d in definitions:
@@ -264,7 +270,8 @@ def build_snapshot(
             reading.tenant_id,
             reading.project_id,
             reading.window_index,
-        ) != (key, tenant_id, project_id, window_index):
+            reading.cutoff_evidence,
+        ) != (key, tenant_id, project_id, window_index, cutoff_evidence):
             reading = None
         if len(defs) > 1:
             d0 = by_key[key][0]
@@ -272,13 +279,19 @@ def build_snapshot(
                 KpiRow(key, "conflict", KpiState.UNKNOWN, None, None, d0.direction, 0, (), "", "")
             )
             continue
-        rows.append(_row(next(iter(defs)), reading, verified))
+        rows.append(_row(next(iter(defs)), reading, verified, cutoff_at))
     its = _dedupe_items(items)
     per: dict[tuple[str, Ownership], dict[str, int]] = defaultdict(lambda: defaultdict(int))
     blockers: dict[tuple[str, Ownership], set[str]] = defaultdict(set)
     unowned: dict[str, int] = defaultdict(int)
     for it in its:
-        if it.ownership in ("seat", "shared", "stand_in") and it.seat and it.seat.strip():
+        pinned = bool(it.assignment_receipt.strip())
+        if (
+            it.ownership in ("seat", "shared", "stand_in")
+            and it.seat
+            and it.seat.strip()
+            and pinned
+        ):
             k = (it.seat, it.ownership)
             per[k]["owned"] += 1
             per[k][it.outcome] += 1
@@ -320,6 +333,13 @@ def build_snapshot(
 
 def _floor_consistent(f: FloorResult) -> bool:
     """Counts, ids, basis, target and verdict agree with each other."""
+    if f.basis not in ("crew_ready", "merged") or f.verdict not in (
+        "met",
+        "below_floor",
+        "waived",
+        "unknown",
+    ):
+        return False
     if min(f.crew_ready, f.merged, f.waiting_on_owner, f.target) < 0:
         return False
     if len(set(f.ready_prs)) != f.crew_ready or len(set(f.merged_prs)) != f.merged:
@@ -336,7 +356,7 @@ def _floor_consistent(f: FloorResult) -> bool:
 
 def _unverified_floor(f: FloorResult) -> FloorResult:
     return FloorResult(
-        f.basis,
+        f.basis if f.basis in ("crew_ready", "merged") else "crew_ready",
         f.crew_ready,
         f.merged,
         f.waiting_on_owner,
@@ -433,6 +453,8 @@ def missing_responses(
 ) -> list[str]:
     """Keys still without a valid response bound to this snapshot and this
     plan revision; a plan with any is not offered."""
+    if not plan.revision.strip():
+        return needs_response(s)
     rows = {r.key: r for r in s.kpis}
     answered = {
         r.key
