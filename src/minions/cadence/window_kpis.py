@@ -9,7 +9,9 @@ instead of their 14-day rolling selection:
   its completion time;
 - each sample once, by its identity (run id and attempt, or PR URL);
 - only from a source read at or after the window end and read completely;
-  otherwise there is no reading and the snapshot records the KPI unknown.
+  otherwise there is no reading and the snapshot records the KPI unknown;
+- each reading is bound to its tenant, project, window and the frozen
+  definition version, with one evidence id per sample.
 
 No pre-window or post-end fact counts. Pure: inputs in, readings out.
 """
@@ -27,8 +29,11 @@ from minions.kpis import rules
 
 @dataclass(frozen=True)
 class WindowSource:
-    """How a source was read for this window."""
+    """How a source was read for this window, and the window it is for."""
 
+    tenant_id: str
+    project_id: str
+    window_index: int
     repo: str
     start: datetime
     end: datetime
@@ -66,22 +71,48 @@ def _ci_done(runs: Iterable[dict[str, Any]], src: WindowSource) -> list[dict[str
     return [seen[k] for k in sorted(seen)]
 
 
+def _reading(
+    src: WindowSource, key: str, version: str, value: float | None, ids: tuple[str, ...]
+) -> KpiReading:
+    return KpiReading(
+        src.tenant_id,
+        src.project_id,
+        src.window_index,
+        key,
+        version,
+        value,
+        len(ids),
+        ids,
+        "window",
+    )
+
+
 def ci_readings(
-    runs: Iterable[dict[str, Any]], src: WindowSource, min_samples: int
+    runs: Iterable[dict[str, Any]],
+    src: WindowSource,
+    min_samples: int,
+    versions: dict[str, str],
 ) -> dict[str, KpiReading]:
     """``ci_pass_rate`` and ``ci_duration`` for the window, or nothing when
     the source is not usable."""
     if not src.usable():
         return {}
     done = _ci_done(runs, src)
-    ids = tuple(f"run:{r['id']}" for r in done)
+    ids = tuple(f"run:{r['id']}:{r.get('run_attempt') or 1}" for r in done)
     rate = rules.ci_pass_rate_of(done, min_samples)
-    minutes = rules.ci_minutes(done)
-    dur = rules.ci_duration_of(minutes, min_samples)
-    return {
-        "ci_pass_rate": KpiReading("ci_pass_rate", rate.value if rate else None, len(done), ids),
-        "ci_duration": KpiReading("ci_duration", dur.value if dur else None, len(minutes), ids),
-    }
+    timed = [r for r in done if rules.ci_minutes([r])]
+    dur = rules.ci_duration_of(rules.ci_minutes(timed), min_samples)
+    timed_ids = tuple(f"run:{r['id']}:{r.get('run_attempt') or 1}" for r in timed)
+    out: dict[str, KpiReading] = {}
+    if "ci_pass_rate" in versions:
+        out["ci_pass_rate"] = _reading(
+            src, "ci_pass_rate", versions["ci_pass_rate"], rate.value if rate else None, ids
+        )
+    if "ci_duration" in versions:
+        out["ci_duration"] = _reading(
+            src, "ci_duration", versions["ci_duration"], dur.value if dur else None, timed_ids
+        )
+    return out
 
 
 def _pr_key(r: rules.RunLike) -> str | None:
@@ -94,7 +125,10 @@ def _in_repo(r: rules.RunLike, src: WindowSource) -> bool:
 
 
 def change_readings(
-    runs: Iterable[rules.RunLike], src: WindowSource, min_samples: int
+    runs: Iterable[rules.RunLike],
+    src: WindowSource,
+    min_samples: int,
+    versions: dict[str, str],
 ) -> dict[str, KpiReading]:
     """``changes_with_tests`` (by merge time) and ``rework_rate`` (by
     completion time) for the window, each PR once."""
@@ -114,14 +148,22 @@ def change_readings(
     o = [opened[k] for k in sorted(opened)]
     tests = rules.changes_with_tests_of(m, min_samples)
     rework = rules.rework_rate_of(o, min_samples)
-    return {
-        "changes_with_tests": KpiReading(
+    code_ids = tuple(k for k in sorted(merged) if rules.code_changes([merged[k]]))
+    out: dict[str, KpiReading] = {}
+    if "changes_with_tests" in versions:
+        out["changes_with_tests"] = _reading(
+            src,
             "changes_with_tests",
+            versions["changes_with_tests"],
             tests.value if tests else None,
-            rules.code_changes(m),
-            tuple(sorted(merged)),
-        ),
-        "rework_rate": KpiReading(
-            "rework_rate", rework.value if rework else None, len(o), tuple(sorted(opened))
-        ),
-    }
+            code_ids,
+        )
+    if "rework_rate" in versions:
+        out["rework_rate"] = _reading(
+            src,
+            "rework_rate",
+            versions["rework_rate"],
+            rework.value if rework else None,
+            tuple(sorted(opened)),
+        )
+    return out
