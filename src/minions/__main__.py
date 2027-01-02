@@ -7053,37 +7053,54 @@ def resilience_observe(
     notifications and no LLM (startup identity checks still run). Attempts
     and delivery facts have no loader yet and show as unknown.
 
-    The workspace is the authority: the project must be that workspace's own
-    (its canonical project row and repository) before any token is used."""
+    Trusted operator-only command: ``--tenant`` is taken on the operator's
+    word, not as end-user authentication. Even so, the lookup never reads
+    other workspaces: a conflicting active scope is refused first, then the
+    one project row is read inside the workspace's tenant scope (RLS), and
+    its canonical project and repository are checked before any token is
+    used."""
     from datetime import UTC, datetime
+    from uuid import UUID
 
-    from minions.config.portfolio_per_tenant import load_tenant_manifests
+    from minions.db.connection import active_tenant, tenant_scope
     from minions.intelligence.live import resolve_canonical
-    from minions.resilience import Scope, coalesce, detect_all, render_picture
+    from minions.resilience import Scope, coalesce, detect_all, registry, render_picture
     from minions.resilience.loader import load_picture
 
-    tid = (tenant or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
-    if not tid:
-        typer.echo("No workspace: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
-        raise typer.Exit(1)
-    manifest = load_tenant_manifests().get(f"{tid}:{project}")
-    if manifest is None or str(getattr(manifest, "tenant_id", "") or "") != tid:
-        typer.echo(f"No project {project!r} in that workspace.")
-        raise typer.Exit(1)
-    canonical, why = resolve_canonical(manifest)
-    if canonical is None:
-        typer.echo(f"Cannot read {project!r}: {why}.")
-        raise typer.Exit(1)
-    client = _open_github_client(manifest)
-    if client is None:
+    raw_tid = (tenant or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    try:
+        tid = str(UUID(raw_tid))
+    except ValueError:
+        typer.echo("No workspace: pass --tenant <workspace id>, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1) from None
+    current = active_tenant()
+    if current is not None and current != tid:
+        typer.echo("Another workspace is active here; refusing to read a different one.")
         raise typer.Exit(1)
     now = datetime.now(tz=UTC)
-    with client:
-        if client.repo.lower() != canonical.repo.lower():
-            typer.echo("Cannot read: the client is not for the project's canonical repository.")
+    with tenant_scope(tid):
+        manifest = registry.scoped_manifest(tid, project)
+        if manifest is None or str(getattr(manifest, "tenant_id", "") or "") != tid:
+            typer.echo(f"No project {project!r} in that workspace.")
             raise typer.Exit(1)
-        scope = Scope(str(canonical.ref.tenant_id), str(canonical.ref.project_id), canonical.repo)
-        picture = load_picture(client, scope, now)
+        canonical, why = resolve_canonical(manifest)
+        if canonical is None:
+            typer.echo(f"Cannot read {project!r}: {why}.")
+            raise typer.Exit(1)
+        if str(canonical.ref.tenant_id) != tid:
+            typer.echo(f"Cannot read {project!r}: its canonical record is another workspace's.")
+            raise typer.Exit(1)
+        client = _open_github_client(manifest)
+        if client is None:
+            raise typer.Exit(1)
+        with client:
+            if client.repo.lower() != canonical.repo.lower():
+                typer.echo(
+                    "Cannot read: the client is not for the project's canonical repository."
+                )
+                raise typer.Exit(1)
+            scope = Scope(tid, str(canonical.ref.project_id), canonical.repo)
+            picture = load_picture(client, scope, now)
     observations = detect_all(picture, now)
     concerns = coalesce(observations)
     typer.echo(render_picture(picture, concerns, now=now))

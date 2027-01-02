@@ -59,6 +59,26 @@ def _status_outcome(e: GitHubError) -> str:
     return "no_access" if e.status_code in (401, 403, 404) else "unreadable"
 
 
+def _json_or_none(r: httpx.Response) -> Any:
+    """The body, or None when it is not JSON (a strict read says unreadable)."""
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+def _pos_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _nonneg_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_sha(v: str) -> bool:
+    return len(v) == 40 and all(c in "0123456789abcdef" for c in v)
+
+
 class GitHubClient:
     """Thin REST client scoped to a single repo."""
 
@@ -712,76 +732,113 @@ class GitHubClient:
     # wrong shape or a capped total for "nothing there".
 
     def read_open_pull_requests(self, *, per_page: int = 100) -> ReadResult:
+        """Open PRs. Any malformed element (no positive integer number, a
+        head SHA that is not 40 hex, a missing repo or base) or a repeated
+        number makes the whole read ``unreadable``: nothing is dropped
+        silently and no duplicate is promoted to coverage."""
         try:
             r = self._request(
                 "GET", f"/repos/{self.repo}/pulls", params={"state": "open", "per_page": per_page}
             )
         except GitHubError as e:
             return ReadResult([], _status_outcome(e), str(e))
-        body = r.json()
+        body = _json_or_none(r)
         if not isinstance(body, list) or not all(isinstance(pr, dict) for pr in body):
             return ReadResult([], "unreadable", "unexpected response shape")
-        items = [
-            {
-                "number": int(pr["number"]),
-                "head_sha": str((pr.get("head") or {}).get("sha") or ""),
-                "head_repo": str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""),
-                "base_ref": str((pr.get("base") or {}).get("ref") or ""),
-                "base_sha": str((pr.get("base") or {}).get("sha") or ""),
-                "base_repo": str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or ""),
+        items: list[dict[str, Any]] = []
+        for pr in body:
+            head, base = pr.get("head"), pr.get("base")
+            number = pr.get("number")
+            if not _pos_int(number) or not isinstance(head, dict) or not isinstance(base, dict):
+                return ReadResult([], "unreadable", "malformed pull request")
+            item = {
+                "number": number,
+                "head_sha": str(head.get("sha") or ""),
+                "head_repo": str((head.get("repo") or {}).get("full_name") or ""),
+                "base_ref": str(base.get("ref") or ""),
+                "base_sha": str(base.get("sha") or ""),
+                "base_repo": str((base.get("repo") or {}).get("full_name") or ""),
             }
-            for pr in body
-            if "number" in pr
-        ]
+            if not _is_sha(item["head_sha"]) or not item["base_ref"] or not item["base_repo"]:
+                return ReadResult([], "unreadable", "malformed pull request")
+            items.append(item)
+        if len({i["number"] for i in items}) != len(items):
+            return ReadResult([], "unreadable", "repeated pull request number")
         more = 'rel="next"' in (r.headers.get("link") or "")
-        full = not more and len(body) < per_page and len(items) == len(body)
+        full = not more and len(body) < per_page
         return ReadResult(items, "complete" if full else "truncated")
 
     def read_check_runs(self, sha: str, *, per_page: int = 100) -> ReadResult:
+        """Check runs on ``sha``. Every element must have a positive integer
+        id and app id, a name, a known status and this head SHA, or the read
+        is ``unreadable``; a repeated id is ``unreadable``; it is complete
+        only when the unique ids equal ``total_count`` with no next page."""
         try:
             r = self._request(
                 "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": per_page}
             )
         except GitHubError as e:
             return ReadResult([], _status_outcome(e), str(e))
-        body = r.json()
+        body = _json_or_none(r)
         runs = body.get("check_runs") if isinstance(body, dict) else None
         total = body.get("total_count") if isinstance(body, dict) else None
-        if not isinstance(runs, list) or not isinstance(total, int):
+        if not isinstance(runs, list) or not _nonneg_int(total):
             return ReadResult([], "unreadable", "unexpected response shape")
-        items = [
-            {
-                "id": str(run.get("id") or ""),
-                "name": str(run.get("name") or ""),
-                "status": str(run.get("status") or ""),
-                "conclusion": str(run.get("conclusion") or ""),
-                "head_sha": str(run.get("head_sha") or ""),
-                "app_id": str(((run.get("app") or {}).get("id")) or ""),
-                "suite_id": str(((run.get("check_suite") or {}).get("id")) or ""),
-                "started_at": str(run.get("started_at") or ""),
-            }
-            for run in runs
-            if isinstance(run, dict)
-        ]
+        items: list[dict[str, Any]] = []
+        for run in runs:
+            if not isinstance(run, dict):
+                return ReadResult([], "unreadable", "malformed check run")
+            raw_app, raw_suite = run.get("app"), run.get("check_suite")
+            app: dict[str, Any] = raw_app if isinstance(raw_app, dict) else {}
+            suite: dict[str, Any] = raw_suite if isinstance(raw_suite, dict) else {}
+            status = run.get("status")
+            if (
+                not _pos_int(run.get("id"))
+                or not _pos_int(app.get("id"))
+                or not str(run.get("name") or "").strip()
+                or status not in ("queued", "in_progress", "completed", "waiting", "requested",
+                                  "pending")
+                or str(run.get("head_sha") or "") != sha
+            ):  # fmt: skip
+                return ReadResult([], "unreadable", "malformed check run")
+            items.append(
+                {
+                    "id": str(run["id"]),
+                    "name": str(run["name"]),
+                    "status": str(status),
+                    "conclusion": str(run.get("conclusion") or ""),
+                    "head_sha": sha,
+                    "app_id": str(app["id"]),
+                    "suite_id": str(suite.get("id") or ""),
+                    "started_at": str(run.get("started_at") or ""),
+                }
+            )
+        if len({i["id"] for i in items}) != len(items):
+            return ReadResult([], "unreadable", "repeated check run id")
         more = 'rel="next"' in (r.headers.get("link") or "")
-        full = not more and total == len(items) == len(runs)
+        full = not more and total == len(items)
         return ReadResult(items, "complete" if full else "truncated")
 
     def read_branch_protection(self, branch: str) -> tuple[str, dict[str, Any] | None]:
-        """("protected", body), ("unprotected", None) on 404 with a readable
-        branch, or ("no_access" | "unreadable", None). Unlike
-        get_branch_protection, a 403 is never read as "unprotected"."""
+        """("protected", body); ("unprotected", None) only with affirmative
+        evidence, a readable branch that says ``protected: false``; else
+        ("no_access" | "unreadable", None). A 404 on /protection alone is not
+        verified absence (it is also what a reader without admin sees, and
+        rulesets live elsewhere), and a 403 is never read as unprotected."""
         try:
             r = self._request("GET", f"/repos/{self.repo}/branches/{branch}/protection")
         except GitHubError as e:
-            if e.status_code == 404:
-                try:
-                    self._request("GET", f"/repos/{self.repo}/branches/{branch}")
-                except GitHubError as e2:
-                    return _status_outcome(e2), None
+            if e.status_code != 404:
+                return _status_outcome(e), None
+            try:
+                rb = self._request("GET", f"/repos/{self.repo}/branches/{branch}")
+            except GitHubError as e2:
+                return _status_outcome(e2), None
+            branch_body = _json_or_none(rb)
+            if isinstance(branch_body, dict) and branch_body.get("protected") is False:
                 return "unprotected", None
-            return _status_outcome(e), None
-        body = r.json()
+            return "unreadable", None
+        body = _json_or_none(r)
         if not isinstance(body, dict):
             return "unreadable", None
         return "protected", body

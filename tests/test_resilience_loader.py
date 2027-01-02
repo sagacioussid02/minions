@@ -154,7 +154,8 @@ def test_wrong_shape_is_unreadable() -> None:
 
 
 def test_total_count_above_returned_is_truncated() -> None:
-    body = {"total_count": 2, "check_runs": [{"id": 1, "name": "t", "app": {"id": 7}}]}
+    run = {"id": 1, "name": "t", "app": {"id": 7}, "status": "completed", "head_sha": HEAD}
+    body = {"total_count": 2, "check_runs": [run]}
     c = _client(lambda req: httpx.Response(200, json=body))
     res = c.read_check_runs(HEAD)
     assert res.outcome == "truncated" and res.items[0]["app_id"] == "7"
@@ -180,15 +181,27 @@ def test_protection_403_is_no_access_and_404_checks_branch() -> None:
 
     assert _client(h403).read_branch_protection("main") == ("no_access", None)
 
-    def h404(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("/protection"):
-            return httpx.Response(404, json={"message": "Branch not protected"})
-        return httpx.Response(200, json={"name": "main"})
+    def h404(branch: dict[str, Any]) -> Any:
+        def h(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/protection"):
+                return httpx.Response(404, json={"message": "Branch not protected"})
+            return httpx.Response(200, json=branch)
 
-    assert _client(h404).read_branch_protection("main") == ("unprotected", None)
+        return h
+
+    # only affirmative evidence says unprotected; a bare 404 is not absence
+    assert _client(h404({"name": "main", "protected": False})).read_branch_protection("main") == (
+        "unprotected",
+        None,
+    )
+    for branch in ({"name": "main"}, {"name": "main", "protected": True}):
+        assert _client(h404(branch)).read_branch_protection("main") == ("unreadable", None)
 
 
 # ---- the CLI: the workspace is the authority ----------------------------------------
+
+A = "aaaaaaaa-0000-4000-8000-000000000001"
+B = "bbbbbbbb-0000-4000-8000-000000000002"
 
 
 def _manifest(tenant: str) -> Any:
@@ -200,9 +213,26 @@ def cli(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     import minions.__main__ as main
     import minions.config.portfolio_per_tenant as per_tenant
     import minions.intelligence.live as live
+    import minions.resilience.registry as registry
+    from minions.db.connection import active_tenant
 
-    state: dict[str, Any] = {"opened": 0, "manifests": {"owner-a:demo": _manifest("owner-a")}}
-    monkeypatch.setattr(per_tenant, "load_tenant_manifests", lambda: state["manifests"])
+    state: dict[str, Any] = {
+        "opened": 0,
+        "lookups": [],
+        "manifests": {(A, "demo"): _manifest(A)},
+    }
+
+    def read_all() -> dict[str, Any]:
+        raise AssertionError("observe must never read every workspace's projects")
+
+    def scoped(tenant_id: str, project: str) -> Any:
+        state["lookups"].append((tenant_id, project, active_tenant()))
+        if active_tenant() != tenant_id:
+            raise registry.ScopeError("outside scope")
+        return state["manifests"].get((tenant_id, project))
+
+    monkeypatch.setattr(per_tenant, "load_tenant_manifests", read_all)
+    monkeypatch.setattr(registry, "scoped_manifest", scoped)
 
     def canonical(m: Any) -> tuple[Any, str]:
         ref = SimpleNamespace(
@@ -230,18 +260,19 @@ def cli(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def test_cli_refuses_another_workspaces_project(cli: dict[str, Any]) -> None:
-    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", "owner-b"])
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", B])
     assert res.exit_code == 1 and cli["opened"] == 0
-    assert "owner-a" not in res.output
+    assert A not in res.output
+    assert cli["lookups"] == [(B, "demo", B)]
 
 
 def test_cli_refuses_unknown_project_without_listing_names(cli: dict[str, Any]) -> None:
-    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "nope", "--tenant", "owner-a"])
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "nope", "--tenant", A])
     assert res.exit_code == 1 and cli["opened"] == 0 and "demo" not in res.output
 
 
 def test_cli_reads_the_workspaces_own_project(cli: dict[str, Any]) -> None:
-    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", "owner-a"])
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", A])
     assert res.exit_code == 0, res.output
     assert cli["opened"] == 1 and "Project picture" in res.output
 
@@ -255,11 +286,124 @@ def test_cli_refuses_a_client_for_another_repo(
         live,
         "resolve_canonical",
         lambda m: (
-            SimpleNamespace(
-                ref=SimpleNamespace(tenant_id="owner-a", project_id="x"), repo="org/other"
-            ),
+            SimpleNamespace(ref=SimpleNamespace(tenant_id=A, project_id="x"), repo="org/other"),
             "",
         ),
     )
-    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", "owner-a"])
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", A])
     assert res.exit_code == 1 and "canonical repository" in res.output
+
+
+def test_cli_looks_up_only_inside_the_requested_scope(cli: dict[str, Any]) -> None:
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", A])
+    assert res.exit_code == 0, res.output
+    assert cli["lookups"] == [(A, "demo", A)]
+
+
+def test_cli_refuses_a_conflicting_active_scope_before_any_lookup(cli: dict[str, Any]) -> None:
+    from minions.db.connection import tenant_scope
+
+    with tenant_scope(B):
+        res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", A])
+    assert res.exit_code == 1 and cli["lookups"] == [] and cli["opened"] == 0
+
+
+@pytest.mark.parametrize("tenant", ["owner-a", "", "  "])
+def test_cli_needs_a_workspace_id(cli: dict[str, Any], tenant: str) -> None:
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", tenant])
+    assert res.exit_code == 1 and cli["lookups"] == [] and cli["opened"] == 0
+
+
+def test_cli_refuses_a_canonical_record_of_another_workspace(
+    cli: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import minions.intelligence.live as live
+
+    monkeypatch.setattr(
+        live,
+        "resolve_canonical",
+        lambda m: (
+            SimpleNamespace(ref=SimpleNamespace(tenant_id=B, project_id="x"), repo="org/repo"),
+            "",
+        ),
+    )
+    res = CliRunner().invoke(cli["app"], ["resilience", "observe", "demo", "--tenant", A])
+    assert res.exit_code == 1 and cli["opened"] == 0
+
+
+def test_scoped_manifest_refuses_to_run_outside_its_scope() -> None:
+    from minions.db.connection import tenant_scope
+    from minions.resilience.registry import ScopeError, scoped_manifest
+
+    with pytest.raises(ScopeError):
+        scoped_manifest(A, "demo")
+    with tenant_scope(B), pytest.raises(ScopeError):
+        scoped_manifest(A, "demo")
+
+
+# ---- strict reads: malformed, duplicate, policy coverage -----------------------------
+
+
+def test_malformed_json_is_unreadable_not_an_exception() -> None:
+    c = _client(lambda req: httpx.Response(200, content=b"{not json"))
+    assert c.read_open_pull_requests().outcome == "unreadable"
+    assert c.read_check_runs(HEAD).outcome == "unreadable"
+
+
+@pytest.mark.parametrize("number", ["7", True, 0, -1, None])
+def test_bad_pr_number_is_unreadable(number: object) -> None:
+    pr = {
+        "number": number,
+        "head": {"sha": PRSHA},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    assert _client(
+        lambda req: httpx.Response(200, json=[pr])
+    ).read_open_pull_requests().outcome == ("unreadable")
+
+
+def test_repeated_pr_or_check_run_is_unreadable() -> None:
+    pr = {
+        "number": 1,
+        "head": {"sha": PRSHA},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    assert (
+        _client(lambda req: httpx.Response(200, json=[pr, pr])).read_open_pull_requests().outcome
+        == "unreadable"
+    )
+    run = {"id": 5, "name": "t", "app": {"id": 7}, "status": "completed", "head_sha": HEAD}
+    body = {"total_count": 2, "check_runs": [run, run]}
+    assert _client(lambda req: httpx.Response(200, json=body)).read_check_runs(HEAD).outcome == (
+        "unreadable"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"id": "5"}, {"id": 0}, {"app": {}}, {"name": " "}, {"status": "weird"}, {"head_sha": PRSHA}],
+)
+def test_malformed_check_run_is_unreadable_not_dropped(bad: dict[str, Any]) -> None:
+    run = {"id": 5, "name": "t", "app": {"id": 7}, "status": "completed", "head_sha": HEAD, **bad}
+    body = {"total_count": 1, "check_runs": [run]}
+    assert _client(lambda req: httpx.Response(200, json=body)).read_check_runs(HEAD).outcome == (
+        "unreadable"
+    )
+
+
+class _Protected(FakeReader):
+    def __init__(self, rsc: dict[str, Any]) -> None:
+        super().__init__()
+        self._rsc = rsc
+
+    def read_branch_protection(self, branch: str) -> tuple[str, dict[str, Any] | None]:
+        return "protected", {"required_status_checks": self._rsc}
+
+
+def test_extra_required_context_makes_the_policy_unknown() -> None:
+    from minions.resilience.loader import _required
+
+    pinned = {"checks": [{"context": "tests", "app_id": 7}], "contexts": ["tests"]}
+    assert _required(_Protected(pinned), "main") == (("app:7", "tests"),)
+    extra = {**pinned, "contexts": ["tests", "deploy-required"]}
+    assert _required(_Protected(extra), "main") is None

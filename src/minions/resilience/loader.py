@@ -108,16 +108,27 @@ def _required(reader: _Reader, branch: str) -> tuple[tuple[str, str], ...] | Non
     if state != "protected" or body is None:
         return None
     rsc = body.get("required_status_checks") or {}
+    if not isinstance(rsc, dict):
+        return None
     checks = rsc.get("checks")
+    contexts = rsc.get("contexts") or []
+    if not isinstance(contexts, list):
+        return None
     if not isinstance(checks, list):
-        return None if rsc.get("contexts") else ()
+        return None if contexts else ()
     out: list[tuple[str, str]] = []
     for c in checks:
+        if not isinstance(c, dict):
+            return None
         name = str(c.get("context") or "")
         app = c.get("app_id")
         if not name or app in (None, -1, ""):
             return None
         out.append((_app(app), name))
+    # every required context must be one of the app-pinned checks; an extra
+    # context (a commit status or an unpinned check) makes the policy unknown
+    if {str(x) for x in contexts} - {name for _, name in out}:
+        return None
     return tuple(sorted(set(out)))
 
 
