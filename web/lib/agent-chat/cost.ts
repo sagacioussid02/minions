@@ -6,7 +6,9 @@
  * cost_log row tagged ``payload.surface='agent_chat'`` — that's how
  * ``minions cost`` reads back the per-surface spend split.
  *
- * Limits (all enforced by the chat route with HTTP 429; reset at midnight UTC):
+ * Limits (enforced by the chat route with HTTP 429 when a known spend is
+ * at/over a cap; reset at midnight UTC. When today's spend cannot be
+ * verified at all, the route answers 503 instead — no limit is claimed):
  * - Per-tenant daily cap: the tenant's own ``cost_cap_daily_usd`` (free tier
  *   $1), never above ``MINIONS_AGENT_CHAT_DAILY_BUDGET_USD`` (default $1).
  *   The founder uses the env cap alone.
@@ -97,26 +99,33 @@ export function tenantDailyCap(tenant: {
 
 /**
  * Return the signed-in tenant's cumulative agent_chat spend today, in USD.
- * Per tenant, so one tenant can't use up another's daily cap. Safe: returns 0 if
- * cost_log is empty/missing or anything goes wrong — never blocks a
- * legitimate operator turn behind an observability hiccup.
+ * Per tenant, so one tenant can't use up another's daily cap. Fails closed
+ * (returns Infinity) when the spend is UNKNOWN — the read failed, or the
+ * aggregate row was missing/nonfinite (the runs.ts admission reads throw
+ * on those) — never as $0, so a broken query can't admit paid chat past
+ * the tenant's limit (#166). The chat route treats a nonfinite result as
+ * "spend unverifiable" and answers 503, distinct from the known-cap 429.
+ * A successful read of a genuinely empty ledger still returns 0 and
+ * admits. `asOf` is the route's one admission instant, shared with the
+ * global read so both checks use the same UTC day.
  */
-export async function agentChatSpendTodayUsd(): Promise<number> {
+export async function agentChatSpendTodayUsd(asOf?: Date): Promise<number> {
   try {
-    return await agentChatSpendToday(await getTenantId());
+    return await agentChatSpendToday(await getTenantId(), asOf);
   } catch (err) {
-    console.warn("[agent-chat cost] spend-today query failed; returning 0", err);
-    return 0;
+    console.warn("[agent-chat cost] spend-today query failed; failing closed", err);
+    return Number.POSITIVE_INFINITY;
   }
 }
 
 /**
  * Today's agent_chat spend across ALL tenants, for the global hard cap.
- * Fails closed (returns Infinity) so a broken query can't lift the cap.
+ * Fails closed (returns Infinity) on an unknown total, same contract as
+ * the tenant read above.
  */
-export async function agentChatSpendTodayAllTenantsUsd(): Promise<number> {
+export async function agentChatSpendTodayAllTenantsUsd(asOf?: Date): Promise<number> {
   try {
-    return await agentChatSpendTodayAllTenants();
+    return await agentChatSpendTodayAllTenants(asOf);
   } catch (err) {
     console.warn("[agent-chat cost] global spend query failed; failing closed", err);
     return Number.POSITIVE_INFINITY;
