@@ -130,6 +130,13 @@ code reads) holds one entry per published count:
   repos is two items), the freshness the confirming evidence must
   carry, and the timestamp a window is measured from (for merges, the
   actual merge timestamp, never a sync or event timestamp). See D8.
+- **change watermark and comparability** — the concrete authoritative
+  generation or change marker the count's source snapshot is taken
+  from (D3), the membership-affecting input classes that marker
+  covers (its completeness), and whether the count is comparable
+  across requests at all: a count whose store cannot supply a
+  trustworthy change watermark is registered **not comparable**, and
+  cross-request disputes about it report unverifiable by rule (D6).
 - **owner surface and allowed labels** — the surface that owns the
   number, and the exact label text it may appear under. A count may
   appear on other surfaces only by reading the canonical value, under
@@ -180,18 +187,67 @@ count where counts in one response read different sources:
 - `scope` — the tenant, project and repo set the counts are bound to,
   in canonical form (a count bound to one repo is never compared
   against a count bound to the tenant);
-- the **source snapshot** — the watermark, read generation or source
-  timestamp the read was taken at, as the authoritative store names
-  it, with `source_at` (the database clock at the read) carried as a
-  field of it, not as a substitute for it;
+- the **source snapshot** — the count's change watermark (below): a
+  generation or change marker over the count's membership-affecting
+  inputs, as the authoritative store names it. `source_at` (the
+  database clock at the read), the request id and the read's
+  wall-clock time are carried as provenance fields of the response;
+  none of them is the snapshot, an input to it, or evidence of
+  sameness or difference;
 - `window` — the explicit window or cutoff the count was computed
   over, in the registry's terms (D8);
 - `registry_version` — the version of each count's definition;
 - `deployment_id`, `commit`, `request_id` — as in cost provenance.
 
+The watermark is defined over the count's **whole
+membership-affecting input set**, not over whichever feed happens to
+carry a generation counter. Verified at current main for the PR
+counts: `openPrRows` (`web/lib/queries.ts`) derives its rows from
+engineer runs, dossier observations, decisions, and the tenant
+project manifest's project-to-repo binding, and a newer verified
+closed observation suppresses a stale open — so a PR-sync generation
+alone misses a pure manifest or decision change, and two readings
+stamped with the same sync generation can be readings of different
+membership. The source snapshot for a count therefore folds in a
+change marker for every input class its membership depends on — for
+PR counts: PR observations (closed-observation suppression
+included), dossier observations, decisions, and the manifest
+binding — and the candidates and all those change markers are read
+in one consistent snapshot. Where the authoritative store cannot
+fold an input class into the snapshot, readings over that class are
+marked not comparable (the evidence protocol reports unverifiable,
+D6) rather than silently treated as same-state.
+
+**The watermark's form is pinned, not just its coverage.** The
+watermark is a change marker: it takes a new value when, and only
+when, a membership-affecting input in its covered set changes — a
+generation counter, a log sequence, a sync generation with its
+completeness flag (the PR counts' marker is of exactly that kind:
+the mirror's sync generation plus its completeness flag, folded
+with the other input classes above, including mirror corrections,
+status changes and window or expiry boundaries where the count's
+membership depends on them). It is never a wall-clock time, a read
+time, or a request timestamp. Two readings of unchanged inputs
+taken a second or an hour apart therefore carry the **same**
+watermark and equivalent source identity, and their differing
+`source_at` values and request ids are provenance, not a state
+change: readings are never filed as two states on time alone, and
+never declared the same state on time alone either. Symmetrically,
+where a reading's watermark is absent, unreadable, or from a
+different generation scheme than the reading it is compared with,
+the two are **not comparable**: the comparison reports unverifiable
+(D6), unless other independently reconstructible evidence — the
+retained membership evidence, below — proves equivalence or
+divergence on its own. And where the authoritative store cannot
+supply a trustworthy change watermark for a count at all, the count
+is registered **not comparable across requests** (D1): disputes
+about it report unverifiable by rule, however precise its
+within-request value is.
+
 Two readings are comparable only when their source identities name
 **equivalent input evidence**: same scope, same source snapshot or
-watermark, same window, same registry version. A headline response and
+watermark, same window, same registry version — `source_at`, the
+request id and the read time are not among the fields compared. A headline response and
 a list response may legitimately carry different count subsets; the
 subsets do not break comparability — the source identity is what is
 compared, never the subset.
@@ -427,7 +483,13 @@ and the list shows it as a marked safe row (its verified identity and
 state, with the malformed part withheld) rather than dropping it.
 Concretely: 33 valid waiting rows plus one genuinely waiting row with
 a malformed label is a count of **34** with 34 rows shown, one of them
-marked — not 33 achieved by quietly redefining who is waiting.
+marked — not 33 achieved by quietly redefining who is waiting. The
+incident that motivates this decision had the other shape: the
+server count read 33 with the malformed row already inside it — 32
+valid rows plus the one malformed-but-waiting row — so the
+acceptance fixture (K8) pins both arithmetics: the general rule at
+33 + 1 = 34, and the incident's own shape at 32 + 1 = 33, where
+dropping the malformed row would have read 32 against a true 33.
 
 The failure is different when the row's **membership or identity
 itself** is unreadable — the read cannot establish that the item is a
@@ -473,7 +535,17 @@ implementation would need to land on the same number:
 - **Watermark and window.** The entry states the exact window or
   cutoff and the timestamp it is measured from. A merged-in-window
   count is measured from the PR's actual merge timestamp, never a
-  sync, ingest or event timestamp. A zero is a claim like any other:
+  sync, ingest or event timestamp. The watermark itself is defined
+  over every membership-affecting input class (D3): a change in any
+  covered class — a manifest binding change with no PR event is the
+  standing case — changes the snapshot identity, and an input class
+  the snapshot cannot cover marks comparisons over it unverifiable.
+  The watermark is a change marker over those inputs, never a
+  timestamp: the timestamps in this entry are the ones windows are
+  measured from, and a window's measured-from timestamp is not a
+  watermark — a count whose only candidate marker is a read time is
+  registered not comparable across requests (D1, D3).
+  A zero is a claim like any other:
   "no merges since Dec 28" may be published only when the repo set is
   complete and the window's reads are verified; over an incomplete
   repo set or an unverified window the count is unavailable, not zero.
@@ -578,6 +650,24 @@ surface working. (Step labels are the task numbers in `tasks.md`.)
   bytes are claimed equal, or by independently established request
   correlation where they differ — reporting diverged, with no
   layer named beyond what the artifacts isolate.
+  A third fixture pins the watermark's coverage (Dot's fixture for
+  the existing watermark hold): two requests at different times with
+  unchanged complete inputs agree on per-count source identity and
+  canonical membership; then only the scoped tenant project-to-repo
+  binding changes — no GitHub event — and later a verified newer
+  closed observation is added; each membership-affecting change must
+  alter the evidence identity or mark the comparison explicitly
+  unverifiable, and the fixture captures the raw body, the rendered
+  count and list and the correlated receipt, not just the count.
+  A fourth fixture pins the watermark's form: two readings over the
+  same unchanged mirror generation at different request timestamps,
+  one serving 6 and the other 21, report diverged — never two
+  states — and the same pair under a changed or unknown generation
+  reports not comparable / unverifiable unless other independently
+  reconstructible evidence proves it.
+  This is source-level scope evidence for the identity definition;
+  it is not the RCA of the live 21-vs-6 incident, and it prescribes
+  no new migration.
 
 Each step follows the usual triangle (build, red team, gate), and no
 cure is claimed until repeat live watches pass under the evidence

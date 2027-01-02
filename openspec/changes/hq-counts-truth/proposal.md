@@ -71,8 +71,17 @@ figures, generalized to every published count.
 - **Snapshot identity on every count response:** every response that
   carries counts carries two distinct identities, never conflated: the
   **source snapshot identity** of the read that produced them — the
-  canonical tenant, project and repo scope, the source snapshot,
-  watermark or read generation, the explicit window or cutoff, and the
+  canonical tenant, project and repo scope, the source snapshot —
+  the count's change watermark: a concrete generation or change
+  marker over every input class that can change a count's
+  membership, never a read time or request timestamp, so a
+  repo-binding or decision change with no PR event moves it, two
+  readings of unchanged inputs carry the same identity however far
+  apart they were taken, an input class it cannot cover marks the
+  comparison unverifiable rather than same-state, and a count whose
+  store can supply no trustworthy watermark is registered not
+  comparable across requests, its disputes unverifiable by rule —
+  the explicit window or cutoff, and the
   registry version — and an **output digest** over the canonical vector
   actually computed, beside the request id, the deployment and the
   commit. The source identity names the evidence read; the digest names
