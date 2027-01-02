@@ -152,6 +152,11 @@ intelligence_app = typer.Typer(
     help="Company knowledge: refresh a project's knowledge baseline and show its receipts.",
 )
 app.add_typer(intelligence_app, name="intelligence")
+resilience_app = typer.Typer(
+    no_args_is_help=True,
+    help="Team resilience (Stage 1, observe only): the project picture and its concerns.",
+)
+app.add_typer(resilience_app, name="resilience")
 throughput_app = typer.Typer(
     no_args_is_help=True,
     help="Throughput and value: read-only stage measurement (#751 T-1).",
@@ -7034,3 +7039,38 @@ def kpis_show(
             line = f"{last.value:g} {d.unit}{change}, {last.samples} samples"
         target = f"  target {d.target:g}" if d.target is not None else ""
         typer.echo(f"{d.label}: {line}{target}")
+
+
+@resilience_app.command("observe")
+def resilience_observe(
+    project: str = typer.Argument(...),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Workspace id; default the founder's."
+    ),
+) -> None:
+    """Read a project's picture from GitHub and print it with what the
+    detectors see. Read-only: it writes nothing, posts nothing and calls no
+    LLM. Attempts and delivery facts have no loader yet and show as unknown."""
+    from datetime import UTC, datetime
+
+    from minions.resilience import Scope, coalesce, detect_all, render_picture
+    from minions.resilience.loader import load_picture
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No workspace: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    manifest = _resolve_project(project, load_active_manifests(PROJECTS_DIR))
+    client = _open_github_client(manifest)
+    if client is None:
+        raise typer.Exit(1)
+    now = datetime.now(tz=UTC)
+    with client:
+        picture = load_picture(client, Scope(tid, manifest.name, client.repo), now)
+    observations = detect_all(picture, now)
+    concerns = coalesce(observations)
+    typer.echo(render_picture(picture, concerns))
+    if not observations:
+        typer.echo("Detectors: nothing observed.")
+    for o in observations:
+        typer.echo(f"- {o.detector}: {o.label} ({o.reason})")

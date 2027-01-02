@@ -681,6 +681,7 @@ class GitHubClient:
                 "conclusion": str(run.get("conclusion") or ""),
                 "html_url": str(run.get("html_url") or run.get("details_url") or ""),
                 "head_sha": run.get("head_sha") or None,
+                "id": str(run.get("id") or ""),
             }
             for run in (r.json().get("check_runs") or [])
         ]
