@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -37,6 +38,45 @@ class ProtectedBranchError(RuntimeError):
 _PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 # Environments treated as production when GitHub does not flag it itself (#262).
 _PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"github-pages", "production"})
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    """A strict read: the items, and whether the read is provably complete.
+
+    ``outcome`` is ``complete``, ``truncated`` (more pages or a total count
+    above what was returned), ``unreadable`` (wrong shape or error) or
+    ``no_access`` (401/403/404). Never an empty complete list for a read
+    that was not provably complete.
+    """
+
+    items: list[dict[str, Any]]
+    outcome: str
+    detail: str = ""
+
+
+def _status_outcome(e: GitHubError) -> str:
+    return "no_access" if e.status_code in (401, 403, 404) else "unreadable"
+
+
+def _json_or_none(r: httpx.Response) -> Any:
+    """The body, or None when it is not JSON (a strict read says unreadable)."""
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
+def _pos_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _nonneg_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_sha(v: str) -> bool:
+    return len(v) == 40 and all(c in "0123456789abcdef" for c in v)
 
 
 class GitHubClient:
@@ -681,9 +721,142 @@ class GitHubClient:
                 "conclusion": str(run.get("conclusion") or ""),
                 "html_url": str(run.get("html_url") or run.get("details_url") or ""),
                 "head_sha": run.get("head_sha") or None,
+                "id": str(run.get("id") or ""),
             }
             for run in (r.json().get("check_runs") or [])
         ]
+
+    # ---- Strict reads (team-resilience R3) ----
+    # Additive: existing methods keep their contracts. These report whether
+    # a read is provably complete, so a caller never takes a short page, a
+    # wrong shape or a capped total for "nothing there".
+
+    def read_open_pull_requests(self, *, per_page: int = 100) -> ReadResult:
+        """Open PRs. Any malformed element (no positive integer number, a
+        head SHA that is not 40 hex, a missing repo or base) or a repeated
+        number makes the whole read ``unreadable``: nothing is dropped
+        silently and no duplicate is promoted to coverage."""
+        try:
+            r = self._request(
+                "GET", f"/repos/{self.repo}/pulls", params={"state": "open", "per_page": per_page}
+            )
+        except GitHubError as e:
+            return ReadResult([], _status_outcome(e), str(e))
+        body = _json_or_none(r)
+        if not isinstance(body, list) or not all(isinstance(pr, dict) for pr in body):
+            return ReadResult([], "unreadable", "unexpected response shape")
+        items: list[dict[str, Any]] = []
+        partial = False
+        for pr in body:
+            head, base = pr.get("head"), pr.get("base")
+            number = pr.get("number")
+            if not _pos_int(number) or not isinstance(head, dict) or not isinstance(base, dict):
+                return ReadResult([], "unreadable", "malformed pull request")
+            head_repo, base_repo = head.get("repo"), base.get("repo")
+            if not isinstance(base_repo, dict) or (
+                head_repo is not None and not isinstance(head_repo, dict)
+            ):
+                return ReadResult([], "unreadable", "malformed pull request repository")
+            item = {
+                "number": number,
+                "head_sha": str(head.get("sha") or ""),
+                "head_repo": str((head_repo or {}).get("full_name") or ""),
+                "base_ref": str(base.get("ref") or ""),
+                "base_sha": str(base.get("sha") or ""),
+                "base_repo": str(base_repo.get("full_name") or ""),
+            }
+            if (
+                not _is_sha(item["head_sha"])
+                or not _is_sha(item["base_sha"])
+                or not str(item["base_ref"]).strip()
+            ):
+                return ReadResult([], "unreadable", "malformed pull request")
+            if str(item["base_repo"]).lower() != self.repo.lower():
+                return ReadResult([], "unreadable", "a pull request targets another repository")
+            if not item["head_repo"]:
+                partial = True  # e.g. a deleted fork: the head's origin is unknown
+            items.append(item)
+        if len({i["number"] for i in items}) != len(items):
+            return ReadResult([], "unreadable", "repeated pull request number")
+        more = 'rel="next"' in (r.headers.get("link") or "")
+        full = not more and len(body) < per_page and not partial
+        detail = "a pull request's head repository is unknown" if partial else ""
+        return ReadResult(items, "complete" if full else "truncated", detail)
+
+    def read_check_runs(self, sha: str, *, per_page: int = 100) -> ReadResult:
+        """Check runs on ``sha``. Every element must have a positive integer
+        id and app id, a name, a known status and this head SHA, or the read
+        is ``unreadable``; a repeated id is ``unreadable``; it is complete
+        only when the unique ids equal ``total_count`` with no next page."""
+        try:
+            r = self._request(
+                "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": per_page}
+            )
+        except GitHubError as e:
+            return ReadResult([], _status_outcome(e), str(e))
+        body = _json_or_none(r)
+        runs = body.get("check_runs") if isinstance(body, dict) else None
+        total = body.get("total_count") if isinstance(body, dict) else None
+        if not isinstance(runs, list) or not _nonneg_int(total):
+            return ReadResult([], "unreadable", "unexpected response shape")
+        items: list[dict[str, Any]] = []
+        for run in runs:
+            if not isinstance(run, dict):
+                return ReadResult([], "unreadable", "malformed check run")
+            raw_app, raw_suite = run.get("app"), run.get("check_suite")
+            app: dict[str, Any] = raw_app if isinstance(raw_app, dict) else {}
+            suite: dict[str, Any] = raw_suite if isinstance(raw_suite, dict) else {}
+            status = run.get("status")
+            if (
+                not _pos_int(run.get("id"))
+                or not _pos_int(app.get("id"))
+                or not str(run.get("name") or "").strip()
+                or status not in ("queued", "in_progress", "completed", "waiting", "requested",
+                                  "pending")
+                or str(run.get("head_sha") or "") != sha
+            ):  # fmt: skip
+                return ReadResult([], "unreadable", "malformed check run")
+            items.append(
+                {
+                    "id": str(run["id"]),
+                    "name": str(run["name"]),
+                    "status": str(status),
+                    "conclusion": str(run.get("conclusion") or ""),
+                    "head_sha": sha,
+                    "app_id": str(app["id"]),
+                    "suite_id": str(suite.get("id") or ""),
+                    "started_at": str(run.get("started_at") or ""),
+                }
+            )
+        if len({i["id"] for i in items}) != len(items):
+            return ReadResult([], "unreadable", "repeated check run id")
+        more = 'rel="next"' in (r.headers.get("link") or "")
+        full = not more and total == len(items)
+        return ReadResult(items, "complete" if full else "truncated")
+
+    def read_branch_protection(self, branch: str) -> tuple[str, dict[str, Any] | None]:
+        """("protected", body); ("unprotected", None) only with affirmative
+        evidence, a readable branch that says ``protected: false``; else
+        ("no_access" | "unreadable", None). A 404 on /protection alone is not
+        verified absence (it is also what a reader without admin sees, and
+        rulesets live elsewhere), and a 403 is never read as unprotected."""
+        try:
+            r = self._request("GET", f"/repos/{self.repo}/branches/{branch}/protection")
+        except GitHubError as e:
+            if e.status_code != 404:
+                return _status_outcome(e), None
+            try:
+                rb = self._request("GET", f"/repos/{self.repo}/branches/{branch}")
+            except GitHubError as e2:
+                return _status_outcome(e2), None
+            branch_body = _json_or_none(rb)
+            if isinstance(branch_body, dict) and branch_body.get("protected") is False:
+                return "unprotected", None
+            return "unreadable", None
+        body = _json_or_none(r)
+        if not isinstance(body, dict):
+            return "unreadable", None
+        return "protected", body
 
     def list_commit_statuses(self, sha: str) -> list[dict[str, Any]]:
         """Latest commit status per context (Vercel reports here): context, state, url."""
