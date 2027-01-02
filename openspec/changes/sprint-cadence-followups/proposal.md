@@ -1,0 +1,101 @@
+# Sprints on time, and every owner answer followed up
+
+## Why
+
+Owner direction (Sidd, Jan 2, 2027):
+
+> "The cadence should keep intact. The KPIs can get affected each Sprint but
+> sprints should be planned and started/finished on time. In a real Agile org
+> if any engineer work is not completed then Sprint doesn't wait. New Sprint
+> starts and engineer work will overflow to next sprint ... Next Sprint the
+> crew team should look into previous KPIs and learn some lessons so that
+> next sprint will be smooth."
+
+> "I don't see any question follow ups or what actions were taken from my
+> questions answering."
+
+What main does today (checked Jan 2 against `5b7f50c` and production, read
+only):
+
+**Cadence.**
+- `scheduled/scheduler.py:planning_blocker` stops planning while a proposal
+  waits for approval, and, outside launch mode, while the previous sprint is
+  in flight without a terminal close receipt or an owner release
+  (`sprint_audit/gate_release.may_plan_next`).
+- The close pass (clean-sprint-unblock D-D) already closes a sprint at its
+  window end and writes a terminal receipt, which releases planning. So a
+  sprint *can* end on time; three things still break the rhythm:
+  1. **An unapproved proposal stops the clock.** Two projects' next sprints
+     have waited for approval since Dec 30; earlier proposals timed out
+     after about 2.5 days, leaving no sprint at all in between.
+  2. **Unfinished work has no formal carry-over.** `sprints/lifecycle.py`
+     has `record_carryover` (T11), but nothing calls it. The T4/#548
+     carry-over guard named in earlier reviews is still unwired.
+  3. **Windows disagree.** One project's current sprint froze a one-hour
+     window in its decision payload (`close_window_end` one hour after
+     approval) while its close jobs were scheduled on a 168-hour cadence.
+     A floor or KPI judged on the frozen window is judged on the wrong time.
+- The knowledge layer's retro and lessons (K-4, K-5) run only at a terminal
+  close and only for cohort projects; none has closed since joining, so no
+  lesson has yet reached a next plan.
+
+**Answers.**
+- A written answer is not carried out when given: `questions/outcomes.py`
+  turns recent answers into notes for the **next** sprint plan. When that
+  plan is blocked (above), the answer waits with it.
+- A yes on a merge ask does nothing by design (`questions/merge_answers.py`:
+  the owner merges). "Can you merge this one?" was answered on Jan 2 and
+  produced no action and no reply.
+- The typed answer-episode contract (owner-answer-receipts, #779 A2a) exists
+  but is dark: no consumer uses it. The last six answers have no binding,
+  acceptance or later activity record.
+- Nobody tells the owner what happened to an answer.
+
+## What changes
+
+1. **The sprint clock never waits.** Every sprint has one authoritative
+   window, frozen at start and used by the close jobs, the floor, the KPIs
+   and HQ alike. At window end the sprint closes, whatever is unfinished.
+2. **Plan ahead of the boundary.** The next plan is drafted before the
+   current window ends, so the owner has time to approve it and the next
+   sprint can start at the boundary. If it is not approved by then, the
+   sprint still starts with only the items the existing approval policy
+   already auto-approves (bugs, tech debt, docs within policy); the items
+   that need the owner wait inside the running sprint, visibly, instead of
+   holding the whole sprint back. *(Owner decision, see below.)*
+3. **Unfinished work carries over.** At close, each unfinished item is
+   carried to the next sprint through the existing T11 transition, keeping
+   its original sprint id, so the old sprint's KPIs record the miss honestly
+   and the new plan shows it as carried, not new.
+4. **The next plan learns from the last.** The close writes the sprint's KPI
+   result and a short retro for every project (not only the knowledge
+   cohort), and the next plan must read it and say what it changes because
+   of it. Lessons go through the knowledge layer's lesson path (K-5).
+5. **Every answer is followed up.** Each owner answer gets, within minutes,
+   a reply on the same question that says one of: *done* (what was
+   carried out, with a link), *queued* (which plan or step will use it, and
+   when), *needs a choice* (a clarifying offer with typed options, quoting
+   the answer), or *can't* (why, and what the owner can do). The answer
+   binds to a typed consumer effect (owner-answer-receipts), never to prose.
+6. **Merge answers are carried out where allowed.** An explicit merge answer
+   on an exact PR head uses the typed merge ruling (clean-sprint-unblock
+   D-A) and the normal merge path when the project's consent permits; when
+   it does not, the reply says so and links the PR, marking it ready first
+   if it is a draft.
+
+## Owner decisions in this change
+
+1. **May an unapproved plan start with only policy-auto-approved items?**
+   (What changes 2.) If no, the sprint boundary still waits for approval,
+   but the plan is drafted early enough to make approval on time likely,
+   and the wait is shown as waiting on the owner.
+2. **Retros for every project, or only the knowledge cohort?** (What changes
+   4.) Widening the cohort is a settings change.
+
+## What stays
+
+- Sprint approval stays owner-only outside the existing auto-approve policy;
+  `never_auto_approve` always wins.
+- The four safety rules, the merge gate, preflight, the GitHub client's
+  branch refusal, consent and caps.
+- Specs only: no runtime code, migration, cron or setting changes here.
