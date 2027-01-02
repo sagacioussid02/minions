@@ -40,11 +40,21 @@ def _key(o: Observation) -> ConcernKey:
     return ConcernKey(o.tenant_id, o.project_id, o.repo_id, o.cause_key)
 
 
+def _dedupe(observations: list[Observation]) -> list[Observation]:
+    """An exact replay of an observation (same detector, scope, cause and
+    evidence) is one observation."""
+    seen: dict[tuple[object, ...], Observation] = {}
+    for o in observations:
+        k = (o.detector, o.tenant_id, o.project_id, o.repo_id, o.cause_key, o.evidence)
+        seen.setdefault(k, o)
+    return list(seen.values())
+
+
 def coalesce(observations: list[Observation]) -> list[Concern]:
     groups: dict[ConcernKey, list[Observation]] = {}
     no_progress: list[Observation] = []
     churned: list[Observation] = []
-    for o in observations:
+    for o in _dedupe(observations):
         if o.detector == "no_progress":
             no_progress.append(o)
             continue
@@ -54,13 +64,13 @@ def coalesce(observations: list[Observation]) -> list[Concern]:
         groups.setdefault(_key(o), []).append(o)
 
     # A churn observation joins a failure concern only when both cover the
-    # very same items in the same scope (the same question re-asked and
+    # very same items in the same tenant, project and repository (the same question re-asked and
     # failing the same way); otherwise it is its own cause.
     for ch in churned:
         same = [
             k
             for k, obs in groups.items()
-            if (k.tenant_id, k.project_id) == (ch.tenant_id, ch.project_id)
+            if (k.tenant_id, k.project_id, k.repo_id) == (ch.tenant_id, ch.project_id, ch.repo_id)
             and {i for o in obs for i in o.items} == set(ch.items)
         ]
         if len(same) == 1:

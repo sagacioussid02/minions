@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from minions.resilience.picture import ProjectPicture, ReadOutcome
-from minions.resilience.progress import ProgressState, classify_progress
+from minions.resilience.picture import Attempt, CheckFact, ProjectPicture, ReadOutcome
+from minions.resilience.progress import MAX_PICTURE_AGE, ProgressState, classify_progress
 
 Detector = Literal[
     "no_progress",
@@ -72,17 +72,16 @@ def _obs(
 
 
 def no_progress(p: ProjectPicture, now: datetime) -> list[Observation]:
-    state, reason = classify_progress(p)
-    if state in (ProgressState.NON_ACTIONABLE, ProgressState.VERIFIED_EMPTY):
+    """A project with nothing due is not failing, however new or quiet it
+    is. A new project within its grace period raises nothing yet."""
+    state, reason = classify_progress(p, now)
+    if state in (ProgressState.NON_ACTIONABLE, ProgressState.VERIFIED_EMPTY, ProgressState.HEALTHY):
         return []
     if (
-        state is ProgressState.HEALTHY
-        and not p.has_crew_pr_ever
+        state is ProgressState.CREW_FAILURE
         and p.onboarded_at is not None
-        and now - p.onboarded_at >= NEW_TENANT_GRACE
+        and now - p.onboarded_at < NEW_TENANT_GRACE
     ):
-        state, reason = ProgressState.CREW_FAILURE, "no crew PR since onboarding"
-    if state is ProgressState.HEALTHY:
         return []
     return [
         _obs(
@@ -98,24 +97,50 @@ def no_progress(p: ProjectPicture, now: datetime) -> list[Observation]:
     ]
 
 
-def same_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
-    by_key: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    repos: dict[str, set[str | None]] = defaultdict(set)
+def _in_window(at: datetime, now: datetime) -> bool:
+    return timedelta(0) <= now - at <= WINDOW
+
+
+def _bound_attempts(p: ProjectPicture, now: datetime) -> list[Attempt]:
+    """Attempts inside the window, once per attempt id. An id bound to two
+    different items, repositories or outcomes is a conflict: it is dropped,
+    never counted, so a replayed receipt cannot inflate a count."""
+    if p.attempts_read is not ReadOutcome.COMPLETE:
+        return []
+    seen: dict[str, Attempt] = {}
+    conflicted: set[str] = set()
     for a in p.attempts:
+        if not a.attempt_id.strip() or not a.item.strip():
+            continue
+        prev = seen.get(a.attempt_id)
+        if prev is None:
+            seen[a.attempt_id] = a
+        elif (prev.item, prev.repo_id, prev.outcome, prev.failure) != (
+            a.item,
+            a.repo_id,
+            a.outcome,
+            a.failure,
+        ):
+            conflicted.add(a.attempt_id)
+    return [a for i, a in seen.items() if i not in conflicted and _in_window(a.at, now)]
+
+
+def same_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
+    """A known identity failing on unique attempts, per repository: the
+    attempts of two repositories never add up into one repeat."""
+    groups: dict[tuple[str | None, str], dict[str, set[str]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    for a in _bound_attempts(p, now):
         if a.outcome != "failed" or a.failure is None or a.failure.key is None:
             continue
-        if now - a.at > WINDOW:
-            continue
-        by_key[a.failure.key][a.item].add(a.attempt_id)
-        repos[a.failure.key].add(a.repo_id)
+        groups[(a.repo_id, a.failure.key)][a.item].add(a.attempt_id)
     out: list[Observation] = []
-    for key, items in by_key.items():
-        total = sum(len(ids) for ids in items.values())
-        worst = max(len(ids) for ids in items.values())
-        if worst < SAME_ON_ITEM and total < SAME_ACROSS:
+    for (repo, key), items in groups.items():
+        ids = {i for s in items.values() for i in s}
+        worst = max(len(s) for s in items.values())
+        if worst < SAME_ON_ITEM and len(ids) < SAME_ACROSS:
             continue
-        repo_set = repos[key]
-        repo = next(iter(repo_set)) if len(repo_set) == 1 else None
         out.append(
             _obs(
                 p,
@@ -123,42 +148,46 @@ def same_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
                 f"failure:{key}",
                 repo_id=repo,
                 items=tuple(items),
-                evidence=tuple(i for ids in items.values() for i in ids),
+                evidence=tuple(ids),
                 label="repeat",
-                reason=f"{total} unique failed attempts with one failure identity in 24h",
+                reason=f"{len(ids)} unique failed attempts with one failure identity in 24h",
             )
         )
     return out
 
 
 def correlated_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
-    del now
+    """Open PRs failing one pinned check with one identity at their own
+    current head. The default head corroborates only PRs in the picture's
+    own (default) repository, only from a fresh, complete read of the exact
+    current head. A match is a shared failure, never proof of its cause."""
     if p.prs_read is not ReadOutcome.COMPLETE:
         return []
-    shared: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
+    fresh = p.fresh(now, MAX_PICTURE_AGE)
+    shared: dict[tuple[str, str, str, str], dict[int, CheckFact]] = defaultdict(dict)
     for pr in p.open_prs:
         for c in pr.checks:
-            if c.conclusion == "failure" and c.failure is not None and c.failure.key:
-                shared[(pr.repo_id, c.workflow, c.name, c.failure.key)].append(pr.number)
+            if (
+                c.conclusion == "failure"
+                and c.pinned
+                and c.sha == pr.head_sha
+                and c.failure is not None
+                and c.failure.key
+            ):
+                shared[(pr.repo_id, c.workflow, c.name, c.failure.key)][pr.number] = c
     out: list[Observation] = []
-    for (repo, workflow, name, key), numbers in shared.items():
-        prs = sorted(set(numbers))
-        head = p.head_failure(workflow, name)
+    for (repo, workflow, name, key), by_pr in shared.items():
+        prs = sorted(by_pr)
+        head = p.head_failure(workflow, name) if repo == p.scope.repo_id else None
         on_main = (
-            p.head_checks_read is ReadOutcome.COMPLETE
-            and head is not None
-            and head.failure is not None
-            and head.failure.key == key
-            and p.head_sha is not None
-            and head.sha == p.head_sha
+            fresh and head is not None and head.failure is not None and head.failure.key == key
         )
         if len(prs) < 2 and not on_main:
             continue
-        # Corroborated = the same pinned check fails on a fresh default head
-        # with the same identity. That is a shared failure, not proof that
-        # main caused any one PR's failure (D1): causation is a later,
-        # separate judgment.
         label = "shared_on_default_head" if on_main else "hypothesis"
+        evidence = [f"check:{repo}#{n}@{by_pr[n].sha}:{by_pr[n].run_id}" for n in prs]
+        if on_main and head is not None:
+            evidence.append(f"check:{repo}@{head.sha}:{head.run_id}")
         out.append(
             _obs(
                 p,
@@ -166,7 +195,7 @@ def correlated_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
                 f"failure:{key}",
                 repo_id=repo,
                 items=tuple(f"pr:{repo}#{n}" for n in prs),
-                evidence=tuple(f"check:{repo}#{n}:{workflow}/{name}" for n in prs),
+                evidence=tuple(evidence),
                 label=label,
                 reason=f"{len(prs)} open PR(s) share a failing {workflow}/{name}"
                 + (" that also fails on the default head" if on_main else ""),
@@ -186,7 +215,7 @@ def said_vs_did(p: ProjectPicture, now: datetime) -> list[Observation]:
             items=(c.item,),
             evidence=(c.claim_id,),
             label=c.kind,
-            reason=c.detail or f"{c.kind} claim disagrees with its artifact",
+            reason=f"{c.kind} claim disagrees with its artifact",
         )
         for c in p.claims
         if c.agrees is False
@@ -196,6 +225,8 @@ def said_vs_did(p: ProjectPicture, now: datetime) -> list[Observation]:
 def unconsumed_owner_input(p: ProjectPicture, now: datetime) -> list[Observation]:
     out: list[Observation] = []
     for o in p.owner_inputs:
+        if o.at > now:
+            continue
         overdue = not o.acted_on and now - o.at > timedelta(hours=o.window_hours)
         if overdue or not o.matched_option:
             out.append(
@@ -217,18 +248,18 @@ def unconsumed_owner_input(p: ProjectPicture, now: datetime) -> list[Observation
 
 def churn(p: ProjectPicture, now: datetime) -> list[Observation]:
     out: list[Observation] = []
-    redone: dict[str, set[str]] = defaultdict(set)
-    for a in p.attempts:
-        if a.outcome in ("withdrawn", "replaced") and now - a.at <= WINDOW:
-            redone[a.item].add(a.attempt_id)
-    for item, ids in redone.items():
+    redone: dict[tuple[str | None, str], set[str]] = defaultdict(set)
+    for a in _bound_attempts(p, now):
+        if a.outcome in ("withdrawn", "replaced"):
+            redone[(a.repo_id, a.item)].add(a.attempt_id)
+    for (repo, item), ids in redone.items():
         if len(ids) >= CHURN_THRESHOLD:
             out.append(
                 _obs(
                     p,
                     "churn",
                     f"churn:{item}",
-                    repo_id=None,
+                    repo_id=repo,
                     items=(item,),
                     evidence=tuple(ids),
                     label="repeated",
@@ -279,6 +310,10 @@ DETECTORS = (
 
 
 def detect_all(p: ProjectPicture, now: datetime) -> list[Observation]:
+    """Every detector over one fresh picture. A stale (or future) picture
+    yields only its unknown delivery state: old facts never corroborate."""
+    if not p.fresh(now, MAX_PICTURE_AGE):
+        return no_progress(p, now)
     out: list[Observation] = []
     for d in DETECTORS:
         out.extend(d(p, now))
