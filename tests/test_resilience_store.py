@@ -168,3 +168,29 @@ def test_postgres_store_refuses_without_matching_tenant_scope() -> None:
         PostgresConcernStore().record([_concern(_obs())], T0)
     with pytest.raises(ConcernStoreError):
         PostgresConcernStore().list_for("", "p")
+
+
+# ---- r3: a concern exists only from scoped evidence, in every store -------------------
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ConcernKey("t", "p", "org/repo", "k1"),  # no observations
+        ConcernKey("", "", None, ""),  # blank key, no observations
+        ConcernKey(" t", "p", None, "k1"),
+        ConcernKey("t", "p", " ", "k1"),
+    ],
+)
+def test_empty_or_blank_concern_is_refused_and_nothing_written(
+    store: Store, key: ConcernKey
+) -> None:
+    with pytest.raises(ConcernStoreError):
+        store.record([_concern(_obs()), Concern(key, ())], T0)
+    assert store.list_for("t", "p") == [] and store.list_for("", "") == []
+
+
+def test_blank_cause_with_evidence_is_refused(store: Store) -> None:
+    with pytest.raises((ConcernStoreError, ValueError)):
+        store.record([Concern(ConcernKey("t", "p", None, " "), (_obs(repo=None),))], T0)
+    assert store.list_for("t", "p") == []

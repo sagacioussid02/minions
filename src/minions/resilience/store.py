@@ -119,12 +119,34 @@ def batch_tenant(concerns: list[Concern]) -> str | None:
     return next(iter(tenants), None)
 
 
+def _clean(v: str | None) -> bool:
+    return v is not None and bool(v.strip()) and v == v.strip()
+
+
+def validate_batch(concerns: list[Concern]) -> str | None:
+    """The batch's one tenant, or a refusal before anything is written.
+
+    A concern exists only from scoped evidence: its key needs a canonical
+    non-blank tenant, project and cause (a repo, when given, likewise), and
+    it needs at least one observation. Every store calls this first, so
+    memory, JSON and Postgres refuse the same inputs."""
+    for c in concerns:
+        k = c.key
+        if not (_clean(k.tenant_id) and _clean(k.project_id) and _clean(k.cause_key)):
+            raise ConcernStoreError("a concern needs its tenant, project and cause")
+        if k.repo_id is not None and not _clean(k.repo_id):
+            raise ConcernStoreError("a concern's repo, when given, must be non-blank")
+        if not c.observations:
+            raise ConcernStoreError("a concern needs at least one observation")
+    return batch_tenant(concerns)
+
+
 def plan_batch(
     existing: dict[str, ConcernRecord], concerns: list[Concern], now: datetime
 ) -> tuple[dict[str, ConcernRecord], list[str]]:
     """The records after this batch and the ids it touched, or a refusal.
     Pure: nothing is written unless the whole batch is valid."""
-    batch_tenant(concerns)
+    validate_batch(concerns)
     out = dict(existing)
     touched: list[str] = []
     for c in concerns:

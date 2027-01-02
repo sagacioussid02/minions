@@ -15,15 +15,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+import psycopg
+
 from minions.db.connection import active_tenant, connect, tenant_scope
 from minions.resilience.concerns import Concern
 from minions.resilience.store import (
     ConcernRecord,
     ConcernStoreError,
     ObservationReceipt,
-    batch_tenant,
     concern_id,
     receipt_id,
+    validate_batch,
 )
 
 
@@ -37,7 +39,7 @@ def _scope_ok(tenant_id: str) -> None:
 
 class PostgresConcernStore:
     def record(self, concerns: list[Concern], now: datetime) -> list[ConcernRecord]:
-        tenant = batch_tenant(concerns)
+        tenant = validate_batch(concerns)
         if tenant is None:
             return []
         _scope_ok(tenant)
@@ -46,22 +48,29 @@ class PostgresConcernStore:
             for c in concerns:
                 k = c.key
                 cid = concern_id(k.tenant_id, k.project_id, k.repo_id, k.cause_key)
+                try:
+                    # a different id for the same logical cause hits the
+                    # logical unique constraint and aborts the whole batch
+                    cur.execute(
+                        """
+                        INSERT INTO resilience_concerns
+                            (tenant_id, concern_id, project_id, repo_id, cause_key,
+                             episode, opened_at)
+                        VALUES (%s, %s, %s, %s, %s, 1, %s)
+                        ON CONFLICT (tenant_id, concern_id) DO NOTHING
+                        """,
+                        (k.tenant_id, cid, k.project_id, k.repo_id, k.cause_key, now),
+                    )
+                except psycopg.errors.UniqueViolation as e:
+                    raise ConcernStoreError("a different id holds this logical cause") from e
                 cur.execute(
-                    """
-                    INSERT INTO resilience_concerns
-                        (tenant_id, concern_id, project_id, repo_id, cause_key, episode, opened_at)
-                    VALUES (%s, %s, %s, %s, %s, 1, %s)
-                    ON CONFLICT (tenant_id, concern_id) DO NOTHING
-                    """,
-                    (k.tenant_id, cid, k.project_id, k.repo_id, k.cause_key, now),
-                )
-                cur.execute(
-                    "SELECT project_id, repo_id, cause_key FROM resilience_concerns"
-                    " WHERE tenant_id = %s AND concern_id = %s",
+                    "SELECT tenant_id::text, project_id, repo_id, cause_key, episode"
+                    " FROM resilience_concerns WHERE tenant_id = %s AND concern_id = %s",
                     (k.tenant_id, cid),
                 )
                 row = cur.fetchone()
-                if row is None or tuple(row) != (k.project_id, k.repo_id, k.cause_key):
+                want_row = (k.tenant_id, k.project_id, k.repo_id, k.cause_key, 1)
+                if row is None or tuple(row) != want_row:
                     raise ConcernStoreError("concern id collides with a different stored identity")
                 for o in c.observations:
                     rid = receipt_id(cid, o)

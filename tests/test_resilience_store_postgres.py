@@ -129,3 +129,56 @@ def _as_app(pg: Any, sql: str) -> None:
         pg.execute("SET LOCAL ROLE minions_app")
         pg.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
         pg.execute(sql)
+
+
+# ---- r3: logical uniqueness and canonical evidence enforced by the database -----------
+
+_INSERT_CONCERN = (
+    "INSERT INTO resilience_concerns (tenant_id, concern_id, project_id, repo_id, cause_key,"
+    " episode, opened_at) VALUES (%s, %s, 'p', %s, 'k9', 1, now())"
+)
+
+
+@pytest.mark.parametrize("repo", ["org/repo", None])
+def test_db_refuses_two_ids_for_one_logical_cause(pg: Any, repo: str | None) -> None:
+    import psycopg
+
+    with pg.transaction():
+        pg.execute("SET LOCAL ROLE minions_app")
+        pg.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
+        pg.execute(_INSERT_CONCERN, (T, "a" * 32, repo))
+        with pytest.raises(psycopg.errors.UniqueViolation), pg.transaction():
+            pg.execute(_INSERT_CONCERN, (T, "b" * 32, repo))
+
+
+@pytest.mark.parametrize("evidence", [[" "], [""], ["a", "a"], [" a"], ["a", None]])
+def test_db_refuses_blank_or_duplicate_evidence(pg: Any, evidence: list[str | None]) -> None:
+    import psycopg
+
+    with pg.transaction():
+        pg.execute("SET LOCAL ROLE minions_app")
+        pg.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
+        pg.execute(_INSERT_CONCERN, (T, "c" * 32, None))
+        with pytest.raises(psycopg.errors.CheckViolation), pg.transaction():
+            pg.execute(
+                "INSERT INTO resilience_observations (tenant_id, receipt_id, concern_id,"
+                " detector, label, reason, evidence, observed_at)"
+                " VALUES (%s, %s, %s, 'same_failure', 'x', 'r', %s, now())",
+                (T, "d" * 32, "c" * 32, evidence),
+            )
+
+
+def test_store_refuses_a_cause_held_by_another_id_with_no_orphans(pg: Any) -> None:
+    import psycopg
+
+    pg.execute(
+        "INSERT INTO resilience_concerns (tenant_id, concern_id, project_id, repo_id, cause_key,"
+        " episode, opened_at) VALUES (%s, %s, 'p', 'org/repo', 'k1', 1, now())",
+        (T, "e" * 32),
+    )
+    with pytest.raises(ConcernStoreError):
+        PostgresConcernStore().record([_concern(_obs(("a1",)))], NOW)
+    with psycopg.connect(PG or "", autocommit=True) as c:
+        c.execute(f"SET search_path TO {pg.execute('SHOW search_path').fetchone()[0]}")
+        n = c.execute("SELECT count(*) FROM resilience_observations").fetchone()
+    assert n is not None and n[0] == 0

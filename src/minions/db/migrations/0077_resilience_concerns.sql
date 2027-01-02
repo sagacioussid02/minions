@@ -7,17 +7,30 @@
 -- RLS is strict like 0072-0076: an absent or empty app.tenant_id GUC sees no
 -- rows. The app role may SELECT and INSERT only.
 
+-- Evidence is canonical at the persistence boundary: at least one id, each
+-- non-NULL, non-blank, already trimmed, and no duplicates.
+CREATE OR REPLACE FUNCTION resilience_evidence_ok(ids text[]) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+    SELECT cardinality(ids) >= 1
+       AND NOT EXISTS (SELECT 1 FROM unnest(ids) e WHERE e IS NULL OR e = '' OR e <> btrim(e))
+       AND (SELECT count(DISTINCT e) FROM unnest(ids) e) = cardinality(ids)
+$fn$;
+
 CREATE TABLE IF NOT EXISTS resilience_concerns (
     tenant_id   UUID NOT NULL,
     concern_id  TEXT NOT NULL CHECK (concern_id ~ '^[0-9a-f]{32}$'),
-    project_id  TEXT NOT NULL CHECK (project_id <> ''),
-    repo_id     TEXT CHECK (repo_id IS NULL OR repo_id <> ''),  -- NULL = project-level
-    cause_key   TEXT NOT NULL CHECK (cause_key <> ''),
+    project_id  TEXT NOT NULL CHECK (project_id <> '' AND project_id = btrim(project_id)),
+    repo_id     TEXT CHECK (repo_id IS NULL OR (repo_id <> '' AND repo_id = btrim(repo_id))),
+    cause_key   TEXT NOT NULL CHECK (cause_key <> '' AND cause_key = btrim(cause_key)),
     episode     INTEGER NOT NULL DEFAULT 1 CHECK (episode >= 1),
     opened_at   TIMESTAMPTZ NOT NULL,
     -- concern_id is a canonical digest of (tenant, project, repo, cause,
     -- episode); the store reads each row back and compares its identity.
-    PRIMARY KEY (tenant_id, concern_id)
+    PRIMARY KEY (tenant_id, concern_id),
+    -- one concern per logical cause and episode, the project-level (NULL
+    -- repo) cause included: two ids for one cause are refused by the DB
+    CONSTRAINT resilience_concerns_logical
+        UNIQUE NULLS NOT DISTINCT (tenant_id, project_id, repo_id, cause_key, episode)
 );
 
 CREATE TABLE IF NOT EXISTS resilience_observations (
@@ -29,7 +42,7 @@ CREATE TABLE IF NOT EXISTS resilience_observations (
     label        TEXT NOT NULL,
     reason       TEXT NOT NULL,
     items        TEXT[] NOT NULL DEFAULT '{}',
-    evidence     TEXT[] NOT NULL CHECK (cardinality(evidence) >= 1),
+    evidence     TEXT[] NOT NULL CHECK (resilience_evidence_ok(evidence)),
     observed_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (tenant_id, receipt_id),
     CONSTRAINT resilience_observations_concern FOREIGN KEY (tenant_id, concern_id)
