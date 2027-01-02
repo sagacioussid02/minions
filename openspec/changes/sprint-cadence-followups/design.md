@@ -1,5 +1,9 @@
 # Design: sprints on time, answers followed up
 
+r3 (Dot's r2): windows chain from the predecessor's end (D1), a durable
+carry-over reference before reconciliation and T11 only as the real handoff
+(D4), and held items in a partial start (D3b).
+
 r2 (Dot's r1 red team, Jan 2): a speculative draft reconciled at close (D3),
 carry-over as referenced lineage fenced at dispatch (D4), partial start as a
 narrow typed subset under an explicit owner decision (D3b), a logical clock
@@ -11,25 +15,32 @@ change, not parallel implementations. Both owner decisions default to deny.
 ## D1. A logical clock
 
 - **Identity and bounds.** Sprint windows are logical UTC intervals keyed
-  `(tenant_id, project_id, window_index)`. Window `k` runs
-  `[anchor + k·cadence, anchor + (k+1)·cadence)`; the anchor and the
-  cadence version are frozen when window 0 starts. A cadence change takes
-  effect from the next window only; it never moves an existing window.
-- **Start record.** Each window gets exactly one start record (unique on its
-  key), with `scheduled_start` and `actual_start` and the delay between
-  them. A late scheduler visit records the real start time; it never
-  backdates work or extends the previous window.
-- **Missed windows.** A window that passes with no approved or startable
-  plan gets a `missed` record (T13: burns no sprint number) with its reason
-  (`waiting_on_owner`, `outage`, `no_plan`, `paused`). An owner-required
-  wait is recorded as a missed or paused window, never as on-time delivery.
-  An outage spanning two windows yields two missed records, not one long
-  sprint.
-- **Fencing.** Start and close transitions for a window take one fenced
-  claim; a late job from an older window, or a job scheduled from a
-  disagreeing frozen value (the one-hour payload under a weekly cadence),
-  is refused by the fence and recorded as `said_vs_did`, not applied. The
-  stored window is not rewritten retroactively.
+  `(tenant_id, project_id, window_index)`. Window `k` starts exactly at
+  window `k−1`'s stored end and lasts the **effective cadence version in
+  force when window `k` is created**; its interval is then immutable. A
+  cadence change (1 h to 168 h at `k = 3`) takes effect from the next window
+  created: window 3 keeps its interval, and window 4 starts at window 3's
+  end and lasts 168 h. Missed windows (T13) chain the same way.
+- **One terminal disposition.** Each window ends in exactly one of
+  **started** or **missed**, unique on its key. Before its start deadline a
+  window is **boundary pending**; the disposition is final only when decided
+  under the fence. A missed window is a record, not a Sprint.
+- **Late visits.** A start visit that arrives after its window has ended
+  records **missed** and never starts expired work (a scheduler 2 h late for
+  a 1 h window). One that arrives inside its window may start, recording the
+  scheduled start, the actual start and the delay. Nothing is backdated and
+  the previous window is never extended.
+- **Missed reasons.** `waiting_on_owner`, `outage`, `no_plan`, `paused`. An
+  owner-required wait is a missed or paused window, never on-time delivery.
+  An outage over two windows gives two missed records.
+- **Fencing and recovery.** Start and close for a window take one fenced
+  claim. An obsolete job identity (a stale start job, or one built from the
+  one-hour frozen payload under a weekly cadence) is refused and recorded as
+  `said_vs_did`. A window that actually started and is still running past
+  its end is **not** abandoned: its canonical close is re-enqueued and runs
+  as a late close or recovery. Its KPI judgment observes the evidence pinned
+  at the window's cutoff, not the time the recovery ran. The stored interval
+  is never rewritten.
 - B1's startup and Sprint 0 gates stay authoritative for a project's first
   window.
 
@@ -85,28 +96,50 @@ setting or unknown evidence means no effect. Zero eligible items means the
 window is missed (D1), not started empty. Duplicate scheduler visits start
 nothing twice (D1 fence).
 
+"Consent" here means the action-specific execution authority for that item
+(plan, issue, dispatch) plus its own risk and scope bound. Merge consent is
+never a substitute.
+
+**Held items.** The items that did not qualify stay **pending, bound to the
+exact immutable revision** the partial start used. The started subset is
+authorized on its own. If the owner approves a held item later **within the
+same live window**, it may start only after A2 reconciliation against the
+current state and a fresh B2 admission; if that reconciliation finds new
+material scope, it needs a new revision and approval. No held item starts
+after its window has ended, and no approval is applied retroactively. With
+partial start off, or zero eligible items, nothing executes and the window
+stays honestly boundary pending until its disposition.
+
 ## D4. Carry-over as referenced lineage
 
-- At the cutoff, unfinished work is **referenced** in the next window, not
-  reissued: an open PR, an in-flight run or a possibly-sent effect stays
-  owned by its original claim.
-- **Ordering:** close the old window (terminal receipt) → create or look up
-  the next window's record → record the carry-over reference (T11) with the
-  item's canonical work id and `original_sprint_id`. T11 is only called
-  once the target exists; when no next window can start (missed), the
-  reference waits on the missed record.
-- **Fencing at dispatch.** The old claim is relinquished or fenced at the
-  real dispatch/admission boundary (T4/#548 guard, a dependency): a
-  re-dispatch of the same canonical work, including a reworded issue over
-  the same files, a concurrent restart or a third sprint, is refused while
-  the original claim lives.
-- **KPIs.** The original window's miss stays immutable. A late merge of a
-  carried item is credited to the window it lands in as carried work,
-  distinctly, and never counted twice.
-- **Keep, reshape, drop.** The next plan decides per reference, with a
-  reason. Dropping or reshaping a reference never closes a PR or widens the
-  authorized scope by itself; those stay separate effects with their own
-  authority.
+Two distinct records, to break the close/reconcile/start cycle:
+
+- **Carry-over reference (at close).** The terminal close receipt writes,
+  in the same transaction, one durable scoped reference per unfinished
+  item, unique on `(tenant, project, origin window, canonical work id)`.
+  It exists whether or not a next window can start yet, and D3's
+  reconciliation reads it. It transfers nothing: an open PR, an in-flight
+  run or a possibly-sent effect stays owned by its original claim. A crash
+  after the close and before the references is impossible by construction
+  (one transaction); a replayed close finds the references by key and
+  writes none twice.
+- **Handoff (T11).** `record_carryover` is called only when both hold: the
+  target is a real started Sprint (a missed-window record is not), and the
+  old claim is relinquished or terminal. It runs atomically with the T4
+  claim transfer at the dispatch/admission boundary. T11 never mints new
+  eligibility while the old PR or run lives; a duplicate handoff finds the
+  existing transition and does nothing.
+- **Fencing at dispatch.** While the original claim lives, re-dispatch of
+  the same canonical work (a reworded issue over the same files, a
+  concurrent restart, a third sprint) is refused by the T4 guard.
+- **KPIs.** The origin window's miss stays immutable. A carried item that
+  lands later, before the next window starts or across missed windows, is
+  recorded as a carried fulfillment under the window it lands in (or under
+  the origin window when no window is running). It never satisfies the new
+  window's new-work floor and is never counted in both windows.
+- **Keep, reshape, drop.** The next plan decides per reference and records
+  the reason. Dropping or reshaping a reference never closes a PR or widens
+  authorized scope by itself.
 - Independent work in the new window proceeds regardless.
 
 ## D5. Retro into the next plan

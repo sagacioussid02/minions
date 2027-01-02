@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A logical sprint clock
-Sprint windows SHALL be logical UTC intervals keyed by tenant, project and window index, with the anchor and cadence version frozen at the first start; a cadence change SHALL apply from the next window only. Each window SHALL have exactly one start record with its scheduled and actual start. A window that passes with no startable plan SHALL be recorded as missed with its reason and SHALL burn no sprint number. Start and close SHALL take one fenced claim per window; a late or disagreeing job SHALL be refused and recorded, and a stored window SHALL NOT be rewritten.
+Sprint windows SHALL be logical UTC intervals keyed by tenant, project and window index. Each window SHALL start exactly at its predecessor's stored end and last the effective cadence version in force when it is created, and its interval SHALL then be immutable; a cadence change SHALL apply from the next window created. Each window SHALL end in exactly one terminal disposition, started or missed, and SHALL be boundary pending until then. A start visit after the window has ended SHALL record missed and SHALL NOT start expired work; one inside the window MAY start, recording scheduled start, actual start and delay. A missed window SHALL burn no sprint number and SHALL NOT be a Sprint. Start and close SHALL take one fenced claim per window; an obsolete job identity SHALL be refused and recorded, while the canonical close of a window that actually started SHALL be re-enqueued and run as recovery, judging KPIs on evidence pinned at the window's cutoff. A stored interval SHALL NOT be rewritten.
 
 #### Scenario: Frozen payload disagrees with the window
 - **WHEN** a job scheduled from a one-hour frozen payload tries to close a window whose stored cadence is weekly
@@ -11,9 +11,17 @@ Sprint windows SHALL be logical UTC intervals keyed by tenant, project and windo
 - **WHEN** the scheduler is down across two window boundaries
 - **THEN** two missed windows are recorded with reason outage, and no sprint is extended
 
-#### Scenario: Late start
-- **WHEN** the start visit runs two hours after the boundary
-- **THEN** the start record keeps the scheduled start, records the actual start and the delay, and backdates nothing
+#### Scenario: Late start inside a long window
+- **WHEN** the start visit runs two hours into a 168-hour window
+- **THEN** the window starts, recording the scheduled start, the actual start and the delay, and backdates nothing
+
+#### Scenario: Late start after a short window ended
+- **WHEN** the start visit runs two hours after a one-hour window's boundary
+- **THEN** the window is recorded as missed and no work starts in it
+
+#### Scenario: Cadence edit, outage and delayed close
+- **WHEN** the cadence changes from one hour to 168 hours during window 3, the scheduler is then down past window 3's end while its work is active, and recovers later
+- **THEN** window 3 keeps its one-hour interval and is closed by a recovery close judged on its cutoff evidence, and window 4 starts at window 3's end with a 168-hour interval
 
 #### Scenario: Waiting on the owner
 - **WHEN** a boundary passes with no approved plan and partial start is off
@@ -25,6 +33,17 @@ A sprint SHALL close at its window end whether or not its items finished, under 
 #### Scenario: Unfinished work at window end
 - **WHEN** a sprint reaches window end with two items unfinished
 - **THEN** it closes on time, its KPIs record the two items as missed, and the next window is released
+
+### Requirement: The next plan learns from the last sprint
+The close SHALL write the sprint's KPI judgment and, for projects in scope under the owner's decision (by default the existing knowledge cohort), a retro through the knowledge layer. The next plan SHALL present them, and the lesson states SHALL follow the knowledge layer (presented, cited, applied only when verified). An absent, failed or stale retro SHALL be recorded as such and never presented as current.
+
+#### Scenario: Project out of scope
+- **WHEN** a project is not in the retro scope
+- **THEN** its close writes the KPI judgment and no retro, and the next plan presents the KPI judgment
+
+#### Scenario: Stale retro
+- **WHEN** the only retro available is older than the evidence it would inform
+- **THEN** it is marked stale and the plan does not treat it as current
 
 ### Requirement: Speculative draft reconciled at close
 The next plan SHALL be drafted at a lead time before the window ends as an immutable speculative revision with a cutoff. At the terminal close, one atomic reconciliation over the final KPI judgment, retro and carried items SHALL produce a versioned delta. An unchanged draft's approved orders MAY start; a material change SHALL supersede the draft with a new revision that needs its own approval, and an approval of a superseded revision SHALL authorize nothing. A lesson SHALL count as applied only when a plan item cites it and its outcome is verified. An unapproved proposal SHALL be withdrawn at its window's end and re-drafted on fresh evidence.
@@ -46,7 +65,7 @@ The next plan SHALL be drafted at a lead time before the window ends as an immut
 - **THEN** it is recorded as presented, not applied
 
 ### Requirement: Partial start only by explicit owner decision
-Partial start SHALL be off unless the owner turns it on for the project, and SHALL NOT be implied by issue-filing or sprint-plan permits. When on, an item SHALL start only if its class is auto-approvable and not never-auto-approve, it has no dependency on an unapproved item, its scope and risk are within the floor, budget and caps are proven and consent is in force, and it SHALL pass admission at the effect. Missing settings or unknown evidence SHALL mean no effect; zero eligible items SHALL mean a missed window.
+Partial start SHALL be off unless the owner turns it on for the project, and SHALL NOT be implied by issue-filing or sprint-plan permits. When on, an item SHALL start only if its class is auto-approvable and not never-auto-approve, it has no dependency on an unapproved item, its scope and risk are within its own bound, budget and caps are proven and its action-specific execution authority is in force (merge consent is not a substitute), and it SHALL pass admission at the effect. Items that do not qualify SHALL stay pending, bound to the exact immutable revision; a later owner approval of a held item within the same live window SHALL start it only after reconciliation against the current state and a fresh admission, and new material scope SHALL need a new revision. No held item SHALL start after its window ends, and no approval SHALL apply retroactively. Missing settings or unknown evidence SHALL mean no effect; zero eligible items SHALL mean a missed window.
 
 #### Scenario: Setting off
 - **WHEN** a mixed feature and bug plan is unapproved at the boundary and partial start is off
@@ -60,12 +79,24 @@ Partial start SHALL be off unless the owner turns it on for the project, and SHA
 - **WHEN** a partially started item's consent expires
 - **THEN** it stops at its next effect and nothing new starts under it
 
+#### Scenario: Held feature approved mid-window
+- **WHEN** partial start began with a bug item and the owner approves the held feature item while the window is still running
+- **THEN** the feature starts only after reconciliation and a fresh admission
+
+#### Scenario: Held feature approved after close
+- **WHEN** the owner approves the held feature item after the window has closed
+- **THEN** it does not start in that window; it becomes a carry-over reference for the next plan
+
+#### Scenario: Revocation during a possibly-sent effect
+- **WHEN** execution authority is revoked while a started item's effect may have been sent
+- **THEN** nothing new starts, and the possibly-sent effect is reconciled before any further action
+
 #### Scenario: Duplicate scheduler visits
 - **WHEN** two scheduler visits reach the same boundary
 - **THEN** the window's fenced claim lets only one start anything
 
 ### Requirement: Carry-over as referenced lineage
-At close, unfinished work SHALL be referenced in the next window, not reissued: an open PR, in-flight run or possibly-sent effect SHALL stay owned by its original claim. The carry-over reference SHALL be recorded only after the old window's terminal receipt and once the target window exists, with the canonical work id and original sprint id. Re-dispatch of the same canonical work SHALL be refused at the dispatch and admission boundary while the original claim lives. The original window's miss SHALL stay immutable and a late success SHALL be credited once, as carried work. Keeping, reshaping or dropping a reference SHALL NOT by itself close a PR or widen authorized scope.
+The terminal close receipt SHALL write, in the same transaction, one durable carry-over reference per unfinished item, unique per tenant, project, origin window and canonical work id, whether or not a next window can start. A reference SHALL transfer nothing: an open PR, in-flight run or possibly-sent effect SHALL stay owned by its original claim. The lifecycle handoff (T11) SHALL run only when the target is a started Sprint and the old claim is relinquished or terminal, atomically with the dispatch-guard claim transfer, and SHALL be idempotent. Re-dispatch of the same canonical work SHALL be refused while the original claim lives. The origin window's miss SHALL stay immutable; a carried item landing later SHALL be recorded once as a carried fulfillment, SHALL NOT satisfy a new window's new-work floor and SHALL NOT be counted in two windows. The next plan SHALL record a reason for keeping, reshaping or dropping each reference, and that decision SHALL NOT by itself close a PR or widen authorized scope.
 
 #### Scenario: Open PR at close
 - **WHEN** a sprint closes with a crew PR still open
@@ -81,10 +112,26 @@ At close, unfinished work SHALL be referenced in the next window, not reissued: 
 
 #### Scenario: No next window yet
 - **WHEN** the next window is missed
-- **THEN** the carry-over reference waits on the missed record and is recorded when a window starts
+- **THEN** the carry-over reference stays on record and no handoff happens until a started Sprint exists and the old claim is terminal
+
+#### Scenario: Replayed close
+- **WHEN** the close is replayed after a crash
+- **THEN** the references are found by key and none is written twice
+
+#### Scenario: Duplicate handoff
+- **WHEN** two workers attempt the same handoff
+- **THEN** one transition is recorded and the other does nothing
+
+#### Scenario: Late merge across missed windows
+- **WHEN** a carried PR merges while the next two windows are missed
+- **THEN** it is recorded once as a carried fulfillment, not as new work, and the origin window's miss is unchanged
+
+#### Scenario: Drop with a reason
+- **WHEN** the next plan drops a carried reference
+- **THEN** the reason is recorded and the PR stays as it is
 
 ### Requirement: Replies are projections of receipts
-Each owner answer SHALL bind to its exact tenant, project, question, answer revision and consumer, with acceptance and effect receipts written by the real consumer. The owner SHALL be shown accepted, queued (with plan and date only when scheduled), in progress, done (only on a verified terminal effect), failed, unknown (possibly sent, being reconciled), needs a choice, can't, or withdrawn. An unknown effect SHALL be reconciled before any retry and never replayed; replies SHALL go through a durable de-duplicated outbox; a queued answer SHALL get a second reply on any terminal outcome. An older revision, another project's answer or an old answer SHALL NOT act.
+A reply reflecting the answer's current receipts SHALL be attempted within one scheduler tick of the answer and of each later receipt change, with recovery on failure, through the owner's existing channel preferences; the attempt SHALL NOT claim an effect that has not been verified. Each owner answer SHALL bind to its exact tenant, project, question, answer revision and consumer, with acceptance and effect receipts written by the real consumer. The owner SHALL be shown accepted, queued (with plan and date only when scheduled), in progress, done (only on a verified terminal effect), failed, unknown (possibly sent, being reconciled), needs a choice, can't, or withdrawn. An unknown effect SHALL be reconciled before any retry and never replayed; replies SHALL go through a durable de-duplicated outbox; a queued answer SHALL get a second reply on any terminal outcome. An older revision, another project's answer or an old answer SHALL NOT act.
 
 #### Scenario: Crash after the effect
 - **WHEN** the consumer crashes after acting and before writing its effect receipt
@@ -98,12 +145,24 @@ Each owner answer SHALL bind to its exact tenant, project, question, answer revi
 - **WHEN** the owner answers "Commit the example file" and no typed option matches
 - **THEN** the owner receives an inert clarifying offer quoting the answer, and nothing executes
 
+#### Scenario: Reply attempt and recovery
+- **WHEN** an answer is accepted and the first reply attempt fails to send
+- **THEN** the reply is retried from the outbox without duplication, and the owner's channel preferences are kept
+
+#### Scenario: Owner edits or revokes an answer
+- **WHEN** the owner edits or revokes an answer before its effect
+- **THEN** the old revision does not act, and the reply reflects the new revision or the revocation
+
 #### Scenario: Missing consumer
 - **WHEN** the answer asks for something no consumer supports
 - **THEN** the reply is can't, with why and what the owner can do
 
 ### Requirement: Merge and ready are separately authorized
 Only an authenticated typed option bound to the exact tenant, project, repo, PR number, full head SHA and current answer revision SHALL be actionable for a merge; a missing asked head SHALL never match. At the effect the consumer SHALL re-check owner authority, risk, reviews at the head, CI, branch protection, merge consent and admission, and a head or authority change SHALL invalidate the answer. Marking a draft ready SHALL be a separate effect, authorized explicitly, never a side effect of a denied or merely permitted merge. Receipts SHALL distinguish ready-only from merged, and human or foreign PRs SHALL be untouched.
+
+#### Scenario: Authorized ready and merge succeed
+- **WHEN** the owner's typed option authorizes ready and merge for a crew-approved draft PR at its current full head, and every re-check passes
+- **THEN** the PR is marked ready and merged through the gate, the receipts record both effects, and the reply says done with a link
 
 #### Scenario: Merge not permitted
 - **WHEN** the owner's typed merge option is for a draft PR and consent does not permit a crew merge

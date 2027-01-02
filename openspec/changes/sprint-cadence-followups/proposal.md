@@ -67,15 +67,18 @@ only):
    its original sprint id, so the old sprint's KPIs record the miss honestly
    and the new plan shows it as carried, not new.
 4. **The next plan learns from the last.** The close writes the sprint's KPI
-   result and a short retro for every project (not only the knowledge
-   cohort), and the next plan must read it and say what it changes because
-   of it. Lessons go through the knowledge layer's lesson path (K-5).
-5. **Every answer is followed up.** Each owner answer gets, within minutes,
-   a reply on the same question that says one of: *done* (what was
-   carried out, with a link), *queued* (which plan or step will use it, and
-   when), *needs a choice* (a clarifying offer with typed options, quoting
-   the answer), or *can't* (why, and what the owner can do). The answer
-   binds to a typed consumer effect (owner-answer-receipts), never to prose.
+   result and, for projects in scope (owner decision 2; by default the
+   existing knowledge cohort only), a retro. The next plan must read them
+   and say what it changes because of them. Lessons go through the
+   knowledge layer's lesson path (K-5).
+5. **Every answer is followed up.** Each owner answer gets a reply on the
+   same question, attempted within one scheduler tick, that reflects its
+   receipts: accepted, queued (with the plan, and a date only when
+   scheduled), in progress, done (only on a verified effect, with a link),
+   failed, unknown (being reconciled), needs a choice (a clarifying offer
+   quoting the answer), can't (why, and what the owner can do), or
+   withdrawn. The answer binds to a typed consumer effect
+   (owner-answer-receipts), never to prose.
 6. **Merge answers are carried out where allowed.** A typed merge answer
    bound to an exact PR and full head uses the typed merge ruling
    (clean-sprint-unblock D-A) and the normal merge path when the project's
