@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -37,6 +38,25 @@ class ProtectedBranchError(RuntimeError):
 _PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 # Environments treated as production when GitHub does not flag it itself (#262).
 _PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"github-pages", "production"})
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    """A strict read: the items, and whether the read is provably complete.
+
+    ``outcome`` is ``complete``, ``truncated`` (more pages or a total count
+    above what was returned), ``unreadable`` (wrong shape or error) or
+    ``no_access`` (401/403/404). Never an empty complete list for a read
+    that was not provably complete.
+    """
+
+    items: list[dict[str, Any]]
+    outcome: str
+    detail: str = ""
+
+
+def _status_outcome(e: GitHubError) -> str:
+    return "no_access" if e.status_code in (401, 403, 404) else "unreadable"
 
 
 class GitHubClient:
@@ -685,6 +705,86 @@ class GitHubClient:
             }
             for run in (r.json().get("check_runs") or [])
         ]
+
+    # ---- Strict reads (team-resilience R3) ----
+    # Additive: existing methods keep their contracts. These report whether
+    # a read is provably complete, so a caller never takes a short page, a
+    # wrong shape or a capped total for "nothing there".
+
+    def read_open_pull_requests(self, *, per_page: int = 100) -> ReadResult:
+        try:
+            r = self._request(
+                "GET", f"/repos/{self.repo}/pulls", params={"state": "open", "per_page": per_page}
+            )
+        except GitHubError as e:
+            return ReadResult([], _status_outcome(e), str(e))
+        body = r.json()
+        if not isinstance(body, list) or not all(isinstance(pr, dict) for pr in body):
+            return ReadResult([], "unreadable", "unexpected response shape")
+        items = [
+            {
+                "number": int(pr["number"]),
+                "head_sha": str((pr.get("head") or {}).get("sha") or ""),
+                "head_repo": str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""),
+                "base_ref": str((pr.get("base") or {}).get("ref") or ""),
+                "base_sha": str((pr.get("base") or {}).get("sha") or ""),
+                "base_repo": str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or ""),
+            }
+            for pr in body
+            if "number" in pr
+        ]
+        more = 'rel="next"' in (r.headers.get("link") or "")
+        full = not more and len(body) < per_page and len(items) == len(body)
+        return ReadResult(items, "complete" if full else "truncated")
+
+    def read_check_runs(self, sha: str, *, per_page: int = 100) -> ReadResult:
+        try:
+            r = self._request(
+                "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": per_page}
+            )
+        except GitHubError as e:
+            return ReadResult([], _status_outcome(e), str(e))
+        body = r.json()
+        runs = body.get("check_runs") if isinstance(body, dict) else None
+        total = body.get("total_count") if isinstance(body, dict) else None
+        if not isinstance(runs, list) or not isinstance(total, int):
+            return ReadResult([], "unreadable", "unexpected response shape")
+        items = [
+            {
+                "id": str(run.get("id") or ""),
+                "name": str(run.get("name") or ""),
+                "status": str(run.get("status") or ""),
+                "conclusion": str(run.get("conclusion") or ""),
+                "head_sha": str(run.get("head_sha") or ""),
+                "app_id": str(((run.get("app") or {}).get("id")) or ""),
+                "suite_id": str(((run.get("check_suite") or {}).get("id")) or ""),
+                "started_at": str(run.get("started_at") or ""),
+            }
+            for run in runs
+            if isinstance(run, dict)
+        ]
+        more = 'rel="next"' in (r.headers.get("link") or "")
+        full = not more and total == len(items) == len(runs)
+        return ReadResult(items, "complete" if full else "truncated")
+
+    def read_branch_protection(self, branch: str) -> tuple[str, dict[str, Any] | None]:
+        """("protected", body), ("unprotected", None) on 404 with a readable
+        branch, or ("no_access" | "unreadable", None). Unlike
+        get_branch_protection, a 403 is never read as "unprotected"."""
+        try:
+            r = self._request("GET", f"/repos/{self.repo}/branches/{branch}/protection")
+        except GitHubError as e:
+            if e.status_code == 404:
+                try:
+                    self._request("GET", f"/repos/{self.repo}/branches/{branch}")
+                except GitHubError as e2:
+                    return _status_outcome(e2), None
+                return "unprotected", None
+            return _status_outcome(e), None
+        body = r.json()
+        if not isinstance(body, dict):
+            return "unreadable", None
+        return "protected", body
 
     def list_commit_statuses(self, sha: str) -> list[dict[str, Any]]:
         """Latest commit status per context (Vercel reports here): context, state, url."""

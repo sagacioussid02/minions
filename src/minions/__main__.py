@@ -7043,33 +7043,50 @@ def kpis_show(
 
 @resilience_app.command("observe")
 def resilience_observe(
-    project: str = typer.Argument(...),
+    project: str = typer.Argument(..., help="The project's name in that workspace."),
     tenant: str | None = typer.Option(
         None, "--tenant", help="Workspace id; default the founder's."
     ),
 ) -> None:
     """Read a project's picture from GitHub and print it with what the
-    detectors see. Read-only: it writes nothing, posts nothing and calls no
-    LLM. Attempts and delivery facts have no loader yet and show as unknown."""
+    detectors see. Read-only: no store writes, no GitHub writes, no
+    notifications and no LLM (startup identity checks still run). Attempts
+    and delivery facts have no loader yet and show as unknown.
+
+    The workspace is the authority: the project must be that workspace's own
+    (its canonical project row and repository) before any token is used."""
     from datetime import UTC, datetime
 
+    from minions.config.portfolio_per_tenant import load_tenant_manifests
+    from minions.intelligence.live import resolve_canonical
     from minions.resilience import Scope, coalesce, detect_all, render_picture
     from minions.resilience.loader import load_picture
 
-    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    tid = (tenant or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
     if not tid:
         typer.echo("No workspace: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
         raise typer.Exit(1)
-    manifest = _resolve_project(project, load_active_manifests(PROJECTS_DIR))
+    manifest = load_tenant_manifests().get(f"{tid}:{project}")
+    if manifest is None or str(getattr(manifest, "tenant_id", "") or "") != tid:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    canonical, why = resolve_canonical(manifest)
+    if canonical is None:
+        typer.echo(f"Cannot read {project!r}: {why}.")
+        raise typer.Exit(1)
     client = _open_github_client(manifest)
     if client is None:
         raise typer.Exit(1)
     now = datetime.now(tz=UTC)
     with client:
-        picture = load_picture(client, Scope(tid, manifest.name, client.repo), now)
+        if client.repo.lower() != canonical.repo.lower():
+            typer.echo("Cannot read: the client is not for the project's canonical repository.")
+            raise typer.Exit(1)
+        scope = Scope(str(canonical.ref.tenant_id), str(canonical.ref.project_id), canonical.repo)
+        picture = load_picture(client, scope, now)
     observations = detect_all(picture, now)
     concerns = coalesce(observations)
-    typer.echo(render_picture(picture, concerns))
+    typer.echo(render_picture(picture, concerns, now=now))
     if not observations:
         typer.echo("Detectors: nothing observed.")
     for o in observations:

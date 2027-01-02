@@ -1,16 +1,26 @@
 """Read-only picture loader (team-resilience Stage 1, R3).
 
-Builds a :class:`ProjectPicture` from GitHub reads only: the default head
-and its check runs, the branch's required checks, and the open PRs with
-the check runs at each PR's own head. Every read records how it went; a
-failed or capped read is kept as such, never as empty.
+Builds a :class:`ProjectPicture` from strict GitHub reads only: the default
+head and its check runs, each protected branch's required checks (the
+default branch's and each PR base's own), and the open PRs with the check
+runs at each PR's own head. Every read keeps its outcome: a wrong shape, a
+short page with more to fetch, a total count above what came back, a 403 or
+an error is never an empty complete read.
+
+A required check is matched by name *and* its app when branch protection
+restricts it to one; a requirement with no app restriction could be met by
+any app or a commit status, which this loader does not read, so that
+policy is unknown. Check runs have no ordered attempts here, so two runs of
+one check at one head are ambiguous.
 
 Attempts and delivery-state facts have no loader yet, so they are
-``not_configured``: the picture's delivery state is then unknown, which is
-the truth. Check runs carry no structured failure evidence, so their
-failure identity is unknown and cannot prove two failures are the same.
+``not_configured``: the delivery state is unknown, which is the truth.
+Check runs carry no structured failure evidence, so their failure identity
+is unknown and cannot prove two failures are the same.
 
-Reads only. No store writes, no GitHub writes, no LLM.
+Reads only. No store writes, no GitHub writes, no LLM. The caller must
+resolve the tenant's canonical project and repository before opening a
+reader; the loader refuses a reader for any other repository.
 """
 
 from __future__ import annotations
@@ -21,10 +31,10 @@ from typing import Any, Protocol
 from minions.resilience.identity import FailureEvidence, failure_id
 from minions.resilience.picture import CheckFact, PrFact, ProjectPicture, ReadOutcome, Scope
 
-# GitHub check runs are keyed by name within a repository.
-CHECKS = "checks"
-PR_PAGE = 50
-RUN_PAGE = 100
+
+class _Result(Protocol):
+    items: list[dict[str, Any]]
+    outcome: str
 
 
 class _Reader(Protocol):
@@ -32,9 +42,17 @@ class _Reader(Protocol):
 
     def get_default_branch(self) -> str: ...
     def get_branch_ref(self, branch: str) -> Any: ...
-    def get_branch_protection(self, branch: str) -> dict[str, Any] | None: ...
-    def list_open_pull_requests(self, *, per_page: int = 50) -> list[dict[str, Any]]: ...
-    def list_commit_check_runs(self, sha: str) -> list[dict[str, Any]]: ...
+    def read_branch_protection(self, branch: str) -> tuple[str, dict[str, Any] | None]: ...
+    def read_open_pull_requests(self, *, per_page: int = 100) -> _Result: ...
+    def read_check_runs(self, sha: str, *, per_page: int = 100) -> _Result: ...
+
+
+_OUTCOMES = {
+    "complete": ReadOutcome.COMPLETE,
+    "truncated": ReadOutcome.TRUNCATED,
+    "no_access": ReadOutcome.NO_ACCESS,
+    "unreadable": ReadOutcome.UNREADABLE,
+}
 
 
 def _outcome(exc: Exception) -> ReadOutcome:
@@ -42,13 +60,20 @@ def _outcome(exc: Exception) -> ReadOutcome:
     return ReadOutcome.NO_ACCESS if code in (401, 403, 404) else ReadOutcome.UNREADABLE
 
 
+def _app(app_id: object) -> str:
+    return f"app:{app_id}"
+
+
 def _checks(reader: _Reader, sha: str) -> tuple[tuple[CheckFact, ...], ReadOutcome]:
+    if not sha:
+        return (), ReadOutcome.UNREADABLE
     try:
-        runs = reader.list_commit_check_runs(sha)
+        res = reader.read_check_runs(sha)
     except Exception as exc:  # noqa: BLE001 - every failed read is recorded, never raised
         return (), _outcome(exc)
+    read = _OUTCOMES.get(res.outcome, ReadOutcome.UNREADABLE)
     facts: list[CheckFact] = []
-    for run in runs:
+    for run in res.items:
         status = str(run.get("status") or "")
         conclusion = str(run.get("conclusion") or "") if status == "completed" else "pending"
         failure = None
@@ -56,64 +81,88 @@ def _checks(reader: _Reader, sha: str) -> tuple[tuple[CheckFact, ...], ReadOutco
             failure = failure_id(
                 FailureEvidence(kind="none", source="ci", step=str(run.get("name") or ""))
             )
+        app = str(run.get("app_id") or "")
         facts.append(
             CheckFact(
                 sha=str(run.get("head_sha") or ""),
-                workflow=CHECKS,
+                workflow=_app(app) if app else "app:unknown",
                 name=str(run.get("name") or ""),
                 conclusion=conclusion or "unknown",
                 failure=failure,
                 run_id=str(run.get("id") or ""),
             )
         )
-    read = ReadOutcome.TRUNCATED if len(runs) >= RUN_PAGE else ReadOutcome.COMPLETE
     return tuple(facts), read
 
 
-def _required(protection: dict[str, Any] | None) -> tuple[tuple[str, str], ...] | None:
-    if protection is None:
+def _required(reader: _Reader, branch: str) -> tuple[tuple[str, str], ...] | None:
+    """The branch's required checks as (app, name), or None when the policy
+    is not provably known (no access, unreadable, or a requirement any app
+    or a commit status could meet)."""
+    try:
+        state, body = reader.read_branch_protection(branch)
+    except Exception:  # noqa: BLE001
         return None
-    rsc = protection.get("required_status_checks") or {}
-    names = {str(c.get("context") or "") for c in rsc.get("checks") or []}
-    names |= {str(c) for c in rsc.get("contexts") or []}
-    return tuple((CHECKS, n) for n in sorted(n for n in names if n))
+    if state == "unprotected":
+        return ()
+    if state != "protected" or body is None:
+        return None
+    rsc = body.get("required_status_checks") or {}
+    checks = rsc.get("checks")
+    if not isinstance(checks, list):
+        return None if rsc.get("contexts") else ()
+    out: list[tuple[str, str]] = []
+    for c in checks:
+        name = str(c.get("context") or "")
+        app = c.get("app_id")
+        if not name or app in (None, -1, ""):
+            return None
+        out.append((_app(app), name))
+    return tuple(sorted(set(out)))
 
 
 def load_picture(reader: _Reader, scope: Scope, now: datetime) -> ProjectPicture:
-    """One read of the repository; never raises on a failed GitHub read."""
+    """One read of the scope's repository; never raises on a failed GitHub
+    read. Refuses, before any read, a reader for another repository."""
+    if not scope.repo_id or reader.repo.lower() != scope.repo_id.lower():
+        raise ValueError("the reader is not for the scope's repository")
     branch: str | None = None
     head: str | None = None
     head_checks: tuple[CheckFact, ...] = ()
     head_read = ReadOutcome.UNREADABLE
     required: tuple[tuple[str, str], ...] | None = None
+    policies: dict[str, tuple[tuple[str, str], ...] | None] = {}
     try:
         branch = reader.get_default_branch()
         head = str(reader.get_branch_ref(branch).sha)
         head_checks, head_read = _checks(reader, head)
-        required = _required(reader.get_branch_protection(branch))
+        required = policies[branch] = _required(reader, branch)
     except Exception as exc:  # noqa: BLE001
         head_read = _outcome(exc)
     prs: list[PrFact] = []
-    prs_read = ReadOutcome.COMPLETE
     try:
-        raw = reader.list_open_pull_requests(per_page=PR_PAGE)
-        if len(raw) >= PR_PAGE:
-            prs_read = ReadOutcome.TRUNCATED
-        for pr in raw:
+        res = reader.read_open_pull_requests()
+        prs_read = _OUTCOMES.get(res.outcome, ReadOutcome.UNREADABLE)
+        for pr in res.items:
+            base = str(pr.get("base_ref") or "")
+            same_repo = str(pr.get("base_repo") or "").lower() == reader.repo.lower()
+            if base and same_repo and base not in policies:
+                policies[base] = _required(reader, base)
             sha = str(pr.get("head_sha") or "")
-            checks, read = _checks(reader, sha) if sha else ((), ReadOutcome.UNREADABLE)
-            if read is not ReadOutcome.COMPLETE and prs_read is ReadOutcome.COMPLETE:
-                prs_read = ReadOutcome.PARTIAL
+            checks, read = _checks(reader, sha)
             prs.append(
                 PrFact(
                     number=int(pr["number"]),
                     repo_id=reader.repo,
                     head_sha=sha,
-                    base_sha="",
+                    base_sha=str(pr.get("base_sha") or ""),
                     crew_authored=False,
                     files=(),
                     checks=checks,
                     files_read=ReadOutcome.NOT_CONFIGURED,
+                    checks_read=read,
+                    required_checks=policies.get(base) if base and same_repo else None,
+                    base_ref=base,
                 )
             )
     except Exception as exc:  # noqa: BLE001
