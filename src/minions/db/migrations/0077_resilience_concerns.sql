@@ -1,0 +1,59 @@
+-- team-resilience (#846) Stage 1: concerns and their observation receipts.
+-- Additive and append-only; no existing table is altered. One row per cause
+-- (concern_id is a digest of tenant, project, repo key, cause key and
+-- episode), and one idempotent receipt per observation. Nothing acts on
+-- these rows in Stage 1 (observe only).
+-- RLS is strict like 0072-0076: an absent or empty app.tenant_id GUC sees no
+-- rows. The app role may SELECT and INSERT only.
+
+CREATE TABLE IF NOT EXISTS resilience_concerns (
+    tenant_id   UUID NOT NULL,
+    concern_id  TEXT NOT NULL CHECK (concern_id ~ '^[0-9a-f]{32}$'),
+    project_id  TEXT NOT NULL CHECK (project_id <> ''),
+    repo_key    TEXT NOT NULL CHECK (repo_key <> ''),
+    cause_key   TEXT NOT NULL CHECK (cause_key <> ''),
+    episode     INTEGER NOT NULL DEFAULT 1 CHECK (episode >= 1),
+    opened_at   TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, concern_id),
+    UNIQUE (tenant_id, project_id, repo_key, cause_key, episode)
+);
+
+CREATE TABLE IF NOT EXISTS resilience_observations (
+    tenant_id    UUID NOT NULL,
+    receipt_id   TEXT NOT NULL CHECK (receipt_id ~ '^[0-9a-f]{32}$'),
+    concern_id   TEXT NOT NULL,
+    detector     TEXT NOT NULL CHECK (detector IN ('no_progress', 'same_failure',
+                     'correlated_failure', 'said_vs_did', 'unconsumed_owner_input', 'churn')),
+    label        TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    items        TEXT[] NOT NULL DEFAULT '{}',
+    evidence     TEXT[] NOT NULL DEFAULT '{}',
+    observed_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, receipt_id),
+    CONSTRAINT resilience_observations_concern FOREIGN KEY (tenant_id, concern_id)
+        REFERENCES resilience_concerns (tenant_id, concern_id)
+);
+
+CREATE INDEX IF NOT EXISTS resilience_observations_by_concern
+    ON resilience_observations (tenant_id, concern_id, observed_at);
+
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['resilience_concerns', 'resilience_observations'] LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE schemaname = current_schema()
+            AND tablename = t AND policyname = 'tenant_isolation'
+        ) THEN
+            EXECUTE format(
+                'CREATE POLICY tenant_isolation ON %I USING (tenant_id = NULLIF(current_setting(''app.tenant_id'', true), '''')::uuid) WITH CHECK (tenant_id = NULLIF(current_setting(''app.tenant_id'', true), '''')::uuid)', t);
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'minions_app') THEN
+            EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON %I FROM minions_app', t);
+            EXECUTE format('GRANT SELECT, INSERT ON %I TO minions_app', t);
+        END IF;
+    END LOOP;
+END
+$$;
