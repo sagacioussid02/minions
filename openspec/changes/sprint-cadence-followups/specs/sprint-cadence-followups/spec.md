@@ -39,34 +39,82 @@ A sprint SHALL close at its window end whether or not its items finished, under 
 - **THEN** it closes on time, its KPIs record the two items as missed, and the next window is released
 
 ### Requirement: A KPI snapshot per sprint
-At the terminal close, one immutable KPI snapshot SHALL be written for the window, pinned to its cutoff evidence, holding the delivery floor (crew-ready, merged and waiting-on-owner counts, target and verdict), every leadership KPI defined for the project (value, target, direction, met or missed), carry-over counts (planned, finished, carried, dropped), and per-seat rows (items owned, finished, carried and dropped, with recorded review outcomes). A KPI whose input cannot be read SHALL be unknown, never zero or met. A carried item SHALL keep its owning seat in its carry-over reference. Past snapshots SHALL NOT be recomputed, and per-seat rows SHALL NOT gate dispatch.
+At the terminal close, one immutable KPI snapshot SHALL be written for the window, pinned to its cutoff evidence and scoped to one canonical tenant and project, holding the delivery floor as the existing floor result (basis, counts, target, verdict, waiver reason, ready and merged PR ids), every leadership KPI whose definition was frozen at the window's start, carry-over counts counted once per canonical work id, and per-seat rows. Each sprint KPI SHALL be computed by the existing formula over a bounded input set: only events completed or merged in the window and observed by the cutoff, each sample with its exact identity and de-duplicated by it. A rolling value SHALL be recorded only with its actual interval and SHALL NOT pass or fail a sprint KPI. Each KPI row SHALL have exactly one state: met, missed, no target, inactive, insufficient samples, unknown or unverified; a measured zero SHALL be judged like any value, and a non-finite value, unknown direction or duplicate definition key SHALL be unknown. A definition added, edited, retargeted or deactivated during a window SHALL apply from the next window. Per-seat rows SHALL use ownership pinned at the cutoff, distinguish seat, shared, stand-in, system, unassigned and unknown ownership, never fill unknown from the current roster, count each item once, and list recorded blockers for carried items. A later waiver or correction SHALL be appended as a linked disposition. Past snapshots SHALL NOT be recomputed, and per-seat rows SHALL NOT gate dispatch or be read outside the tenant.
 
 #### Scenario: Both KPI sets recorded
 - **WHEN** a sprint closes with two items merged, one carried and the CI pass rate below target
-- **THEN** its snapshot records the floor counts and verdict, each leadership KPI with its target and whether it was met, and the carry-over counts
+- **THEN** its snapshot records the floor result with its basis and PR ids, each leadership KPI with its frozen target and state, and the carry-over counts
 
 #### Scenario: Unreadable KPI
 - **WHEN** the CI data for the window cannot be read
 - **THEN** CI pass rate and CI time are recorded as unknown, not zero or met
 
+#### Scenario: Samples outside the window
+- **WHEN** a 1h window closes at 08:00 with three CI successes three days earlier and three more after 08:00
+- **THEN** the sprint CI pass rate has no samples and is recorded as insufficient samples, and any rolling 14-day value is shown with its interval and does not pass the sprint KPI
+
+#### Scenario: Too few samples in the window
+- **WHEN** two CI runs finish in the window and the frozen minimum is three
+- **THEN** the KPI is insufficient samples with a count of two, not met or missed
+
+#### Scenario: Target edited mid-window
+- **WHEN** the owner changes the CI pass rate target during a window
+- **THEN** that window is judged on the target frozen at its start and the new target applies from the next window
+
+#### Scenario: No target defined
+- **WHEN** a KPI is measured but its frozen definition has no target
+- **THEN** it is recorded as no target with its value, and no verdict is invented
+
+#### Scenario: Another repository's runs
+- **WHEN** CI runs from a different repository finish in the window
+- **THEN** they are not counted in this repository's sprint KPI
+
+#### Scenario: Owner-reported outcome
+- **WHEN** an outcome KPI is owner-reported
+- **THEN** the row keeps the owner's value with its as-of time and is not shown as a live measurement
+
 #### Scenario: Whose work carried
-- **WHEN** an item owned by engineer seat 2 is carried
-- **THEN** the snapshot's row for seat 2 counts it as carried, and the carry-over reference keeps seat 2 as its owner
+- **WHEN** an item owned by engineer seat 2 at the cutoff is carried while waiting on an owner hold
+- **THEN** the snapshot's row for seat 2 counts it once as carried with the owner hold as its blocker, and the carry-over reference keeps seat 2 as its owner
+
+#### Scenario: Unassigned item
+- **WHEN** an item had no owner at the cutoff
+- **THEN** it is counted as unassigned, not under a seat from the current roster
+
+#### Scenario: Later waiver
+- **WHEN** the owner waives a below-floor window after its close
+- **THEN** the waiver is appended as a linked disposition and the original floor row is unchanged
 
 ### Requirement: The next plan answers every missed KPI
-The next plan SHALL carry a KPI response for each KPI in the last snapshot that missed its target or is unknown: what it changes because of it, or an explicit no change with a reason. A plan missing a response for a missed or unknown KPI SHALL NOT be offered for approval. A response SHALL count as applied only when the item it names finishes and the next snapshot shows the effect. A seat whose items carried twice SHALL be named in the response.
+The next plan SHALL carry a KPI response, keyed to the exact prior window, snapshot and KPI definition version, for each KPI in the last snapshot that is missed, unknown, unverified or insufficient samples, and for a floor verdict of below floor or unknown. A response SHALL be a named item or process step; for unknown, unverified or insufficient samples, a scoped evidence step or typed reason; or no change with a typed reason from the allowed set, which SHALL NOT waive a security, approval or owner gate. The existing rule that every off-target KPI is named by a plan item SHALL accept any allowed response kind. A plan missing a response SHALL NOT be offered for approval; completeness SHALL be checked on the draft and after the terminal reconciliation, and a changed set SHALL need a new revision. A response SHALL record planned, executed and verified effect separately; verified effect SHALL require the next sprint-window value to move on the same frozen definition with comparable samples and the named item among its evidence. A seat whose items carried in two distinct windows of the same project SHALL be named with its recorded blockers, and a repeated owner-held carry SHALL be named as owner-held, not as the seat's failure.
 
 #### Scenario: Missed CI pass rate
-- **WHEN** the last snapshot shows CI pass rate below target
-- **THEN** the next plan names an item or process step that addresses it, or records no change with a reason
+- **WHEN** the last snapshot shows CI pass rate missed
+- **THEN** the next plan names an item or process step that addresses it, or records no change with an allowed typed reason
 
 #### Scenario: Plan without a response
 - **WHEN** a draft plan has no response for a missed KPI
 - **THEN** it is not offered for approval until the response is added
 
+#### Scenario: Response from another window
+- **WHEN** a plan reuses a response written for an earlier window's snapshot
+- **THEN** it does not count for the current snapshot
+
+#### Scenario: Unknown KPI does not starve the plan
+- **WHEN** the last snapshot has CI pass rate unknown
+- **THEN** a scoped step to restore the CI read, or a typed reason, satisfies the response and the plan's other work proceeds
+
 #### Scenario: Response planned but not applied
 - **WHEN** the item named in a KPI response does not finish in the window
-- **THEN** the response is recorded as planned, not applied
+- **THEN** the response is recorded as planned, not executed or verified
+
+#### Scenario: Improvement without proof
+- **WHEN** the named item finishes and the KPI improves only because of unrelated merges or a changed target
+- **THEN** the response is executed but not verified
+
+#### Scenario: Repeated owner-held carry
+- **WHEN** an item owned by seat 2 carried in two windows because it waited on the owner both times
+- **THEN** the response names it as owner-held with the hold as its blocker, not as seat 2's failure
 
 ### Requirement: The next plan learns from the last sprint
 The close SHALL write the sprint's KPI snapshot and, for projects in scope under the owner's decision (by default the existing knowledge cohort), a retro through the knowledge layer. The next plan SHALL present them, and the lesson states SHALL follow the knowledge layer (presented, cited, applied only when verified). An absent, failed or stale retro SHALL be recorded as such and never presented as current.

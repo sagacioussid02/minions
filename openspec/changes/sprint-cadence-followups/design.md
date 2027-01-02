@@ -1,6 +1,6 @@
 # Design: sprints on time, answers followed up
 
-r5 (owner amendment, Jan 2): a per-sprint KPI snapshot with both KPI sets
+r5 (owner amendment, Jan 2): a per-sprint KPI snapshot with both KPI sets; r6 (Dot's r5 holds): sprint-window measurement scope and definition freeze, floor and per-seat truth, and typed responses reconciled with KPI steering
 and per-seat rows, and a required response to every missed KPI (D4b).
 
 r3 (Dot's r2): windows chain from the predecessor's end (D1), a durable
@@ -158,46 +158,105 @@ Two distinct records, to break the close/reconcile/start cycle:
   authorized scope by itself.
 - Independent work in the new window proceeds regardless.
 
-## D4b. The sprint KPI snapshot (owner amendment, Jan 2)
+## D4b. The sprint KPI snapshot (owner amendment, Jan 2; r6 contract)
 
 At the terminal close, one immutable **KPI snapshot** is written for the
 window, pinned to the window's cutoff evidence, under the same fence as the
-close receipt. It holds both existing KPI sets, computed by their existing
-code, never re-derived:
+close receipt, scoped to one canonical tenant and project (and repository
+where a KPI is per repo). It holds three parts.
 
-- **Delivery floor** (delivery-floor-owner-feedback, `sprint_audit`):
-  `crew_ready`, `merged`, `waiting_on_owner`, the floor target and its
-  verdict (met, below floor, waived by the owner).
-- **Leadership KPIs** (leadership-kpis, `kpis/`): every KPI defined for the
-  project, today `changes_with_tests`, `ci_pass_rate`, `ci_duration` and
-  `rework_rate`, each with its value for the window, its target and
-  direction, and whether it met the target.
-- **Carry-over counts:** items planned, finished, carried (by reference,
-  D4), and dropped, each with its canonical work id.
+**Measurement scope (r6).** The existing leadership-KPI evaluator
+(`kpis/rules`, `kpis/run`) computes a 14-day rolling value with no upper
+bound: probed at an 08:00 cutoff, three successes from three days before a
+1h sprint give 100%, three successes after the cutoff give 100%, and two
+in-window successes give unmeasured. That value is project health, not a
+sprint result, so the snapshot keeps the two apart:
 
-A KPI whose input cannot be read is recorded as **unknown**, never as zero
-or met. A value first recorded in a recovery close follows D1 (cutoff
-evidence or unverified). A KPI definition added later applies from the
-next window; past snapshots are never recomputed.
+- **Sprint-window value.** The same formula, fed an explicit bounded input
+  set: the window's canonical tenant, project and repository; only events
+  whose completion or merge time is in `[start, end)` and was observed by
+  the cutoff watermark; each sample with its exact identity (check suite or
+  workflow run id, head SHA, PR or work id), de-duplicated by that identity.
+  No pre-window or post-cutoff fact counts. A recovery close that cannot
+  reconstruct the set records the KPI **unverified**.
+- **Rolling value.** Recorded beside it only with its actual interval
+  (start, end, watermark) and labeled rolling. A rolling value never passes
+  or fails a sprint KPI.
 
-**Per seat.** Each item in the snapshot carries the crew seat that owned it
-when the window closed (the existing seat id from `team/seats`). The
-snapshot records per seat: items owned, finished, carried and dropped, and
-the seat's review outcomes already recorded by engineer-learning. A carried
-item keeps its owning seat in the carry-over reference, so the next window
-shows whose work carried. This is a record for learning and planning; it is
-not a score that gates dispatch, and it is never shown outside the tenant.
+**Definition freeze (r6).** The KPI definitions (key, version, target,
+unit, direction, source, minimum samples, active or not) in force when the
+window **starts** are frozen with it. Adding, editing, retargeting or
+deactivating a definition applies from the next window. Each KPI row has
+exactly one state:
 
-**A response to every miss.** The next plan (D3's draft, and again after
-reconciliation) must carry a **KPI response** for each KPI in the last
-snapshot that missed its target or is unknown: what the plan changes
-because of it (an item, a reshaped item, a process step), or an explicit
-"no change" with its reason. A response is **applied** only when the item
-it names finishes and the next snapshot shows the effect; otherwise it is
-recorded as planned, not applied. A plan that lacks a response for a missed
-or unknown KPI is incomplete and is not offered for approval. Per-seat
-carry-over feeds the response: a seat whose items carried twice is named in
-the plan's response.
+- `met` / `missed`: finite value, frozen target, frozen direction;
+- `no_target`: measured, but the frozen definition has no target (today's
+  default catalogue has `target=None`), so no verdict is invented;
+- `inactive`: not applicable to this project in this window;
+- `insufficient_samples`: verified read, fewer samples than the frozen
+  minimum (count kept), including zero samples;
+- `unknown`: the input could not be read, was stale or partial;
+- `unverified`: recovery close without reconstructible evidence.
+
+A measured zero is `met` or `missed` like any value; it is never confused
+with the other states. Each row keeps its samples count, the evidence ids,
+the source and, for an owner-reported outcome KPI, the owner's as-of time;
+it never claims live measurement. A non-finite value, an unknown direction
+or two definitions with one key are rejected as `unknown`, never compared.
+
+**Delivery floor (r6).** The existing `FloorResult` is stored whole: basis
+(crew-ready or merged), target, verdict, waiver reason, and the ready and
+merged PR ids with the cutoff policy and evidence. `unknown` (a signal
+could not be read) is distinct from `below_floor`. A later owner waiver, a
+failed post-merge proof or a window correction is appended as a linked
+disposition; the original row is never rewritten.
+
+**Carry-over counts:** items planned, finished, carried (by reference, D4)
+and dropped, each counted once per canonical work id.
+
+**Per seat (r6).** Each item carries its ownership as pinned at the cutoff
+(the assignment or roster revision in force then), using the existing seat
+id from `team/seats`, including shared seats (for example a shared QA seat)
+and stand-ins. Ownership is one of `seat`, `shared`, `stand_in`, `system`,
+`unassigned` or `unknown`; unknown is never filled from the current roster,
+and an item is counted once under its original owner, with the previous
+owner kept when it changed. Each carried item also lists its blockers as
+recorded (owner hold, CI or machinery failure, missing permission). The
+rows are a record for learning and planning, never a score or a cause: an
+item owned by seat 2 that carried twice is not evidence that seat 2 caused
+the delay. They never gate dispatch and are readable only inside the
+tenant.
+
+**A response to every miss (r6).** The next plan must carry a **KPI
+response** for each KPI in the last snapshot whose state is `missed`,
+`unknown`, `unverified` or `insufficient_samples`, and for a floor verdict
+of `below_floor` or `unknown`. A response is keyed to the exact prior
+window, snapshot and KPI definition version, and is one of:
+
+- **change**: a named plan item or process step;
+- **evidence**: for unknown, unverified or insufficient samples only, a
+  scoped step to obtain the evidence, or a typed reason; unknown never
+  starves a plan of real work or forces filler;
+- **no change**: only with a typed reason from the allowed set (target
+  under review, cause outside the crew's control, already addressed by an
+  open item), and never to waive a security, approval or owner gate.
+
+This reconciles with `kpis.steering.kpi_violations`, which today requires a
+named item for every off-target KPI: that rule becomes "a response of any
+allowed kind", and `missed` with no response still blocks the plan.
+Completeness is checked on the draft and again after the terminal
+reconciliation (D3); if reconciliation changes the set of KPIs that need a
+response, the plan needs a new revision under A2.
+
+A response records three separate facts: **planned** (in the approved
+plan), **executed** (the named item finished) and **verified effect** (the
+next snapshot's sprint-window value moved the right way on the same frozen
+definition and comparable samples, with the named item among its
+evidence). An improvement from unrelated work, a changed sample or a
+changed target is not verified effect. Per-seat carry-over feeds the
+response: a seat whose items carried in two distinct windows of the same
+project is named, with its recorded blockers, and a repeated owner-held
+carry is named as owner-held, not as a seat's failure.
 
 ## D5. Retro into the next plan
 
