@@ -91,30 +91,38 @@ One loop per project, run by the team, with four parts:
    Per-item loops that the concern covers (fix rounds, retries, re-asks) are
    paused while it is open, so the team stops repeating the failure.
 
-4. **Fix on the go, or one ready offer.** A within-bounds step goes through
-   the normal path: an issue in the work queue, a PR through preflight,
-   review and the merge gate. A step that needs the owner becomes **one**
+4. **Fix on the go, or one ready offer.** A step whose every operation an
+   existing permit covers goes through the normal path: an issue in the work
+   queue, a PR through preflight, review and the merge gate. Operations with
+   no permit today (closing PRs, updating branches, opening draft PRs) are
+   owner-needed and prepared privately, not written to GitHub to ask. A step that needs the owner becomes **one**
    offer per concern, with the work already prepared and his answer as a
    typed option ("Main fails its checks and two open PRs duplicate a third.
    Fix main and close them?"). On his yes the prepared work proceeds through
    the normal gates; on no, the concern records it and stays quiet until the
    facts change. When the concern clears, a lesson is written.
 
-The ten findings above are the acceptance tests (`design.md` D7).
+The ten findings above are the acceptance tests (`design.md` D7). Failures
+the six shapes do not see are treated as unknown, not as covered.
 
 ## Stages
 
-**Stage 1: see it.** The shared picture, the detectors and concern records,
-shown in HQ and the crew room. No LLM, no automatic action, no owner email
-beyond the existing digest. Success: replaying Jan 2's data opens a concern
-for each of F1–F10, and no concern on a quiet healthy project.
+**Stage 1: observe only.** The shared picture, the detectors, observations
+and concerns, shown in HQ and the crew room. No LLM, no pause, no triage, no
+repair, no new notification. Success: replaying Jan 2's data raises one
+concern per finding F1-F10, and the negative fixtures stay quiet.
 
-**Stage 2: triage and offer.** Team triage and one offer per concern that
-needs the owner. Per-item loops pause under an open concern. Nothing is fixed
-automatically yet.
+**Stage 2: pause, triage and offer.** Behind its own owner-authorized flag,
+shadow first. Holds are scoped to the exact repeat-spend path; offers carry
+privately prepared, inert work.
 
-**Stage 3: fix on the go.** Within-bounds steps are filed as work and run
-through the existing gates. Each stage starts only on the owner's yes.
+**Stage 3: repair.** Authorized repairs run through the existing gates,
+independently approved, with rollback and drain safety. A stage flag is not
+consent: every effect still needs its own authority (design D5).
+
+Success is measured, not claimed: unique retries, duplicate PRs, spend,
+time to verified recovery, owner touches, healthy throughput and false
+holds, before and after, plus two clean live sprint proofs (design D8).
 
 ## What stays
 
