@@ -44,6 +44,7 @@ def _picture(project: str = "p1", **kw: object) -> ProjectPicture:
         prs_read=ReadOutcome.COMPLETE,
         attempts=(),
         attempts_read=ReadOutcome.COMPLETE,
+        delivery_read=ReadOutcome.COMPLETE,
         last_crew_merge_at=NOW - timedelta(hours=1),
     )
     return replace(base, **kw)  # type: ignore[arg-type]
@@ -130,7 +131,7 @@ def test_f1_install_clash_is_one_concern_with_two_detectors() -> None:
 def test_f2_main_failure_shared_by_two_prs() -> None:
     ev = _test(("tests/a.test.js::x",))
     fid = failure_id(ev)
-    head = CheckFact("h" * 40, "ci.yml", "Node tests", "failure", fid)
+    head = CheckFact("h" * 40, "ci.yml", "Node tests", "failure", fid, run_id="r-main")
     prs = tuple(
         PrFact(
             n,
@@ -139,7 +140,7 @@ def test_f2_main_failure_shared_by_two_prs() -> None:
             "b",
             True,
             ("f.py",),
-            (replace(head, sha=f"s{n}"),),
+            (replace(head, sha=f"s{n}", run_id=f"r{n}"),),
             order_id=f"o{n}",
         )
         for n in (62, 64)
@@ -153,7 +154,7 @@ def test_f2_main_failure_shared_by_two_prs() -> None:
 def test_f2_stale_or_different_workflow_asserts_no_main() -> None:
     ev = _test(("tests/a.test.js::x",))
     fid = failure_id(ev)
-    other = CheckFact("h" * 40, "other.yml", "Node tests", "failure", fid)
+    other = CheckFact("h" * 40, "other.yml", "Node tests", "failure", fid, run_id="r-main")
     prs = tuple(
         PrFact(
             n,
@@ -162,7 +163,7 @@ def test_f2_stale_or_different_workflow_asserts_no_main() -> None:
             "b",
             True,
             (f"f{n}.py",),
-            (CheckFact(f"s{n}", "ci.yml", "Node tests", "failure", fid),),
+            (CheckFact(f"s{n}", "ci.yml", "Node tests", "failure", fid, run_id=f"r{n}"),),
         )
         for n in (1, 2)
     )
@@ -174,6 +175,7 @@ def test_f3_no_ci_is_not_passing_and_stalls() -> None:
     p = _picture(
         head_checks_read=ReadOutcome.NOT_CONFIGURED,
         approved_deliverable_due=True,
+        due_items=("order-1",),
         last_crew_merge_at=NOW - timedelta(days=5),
     )
     assert "not known to pass" in render_picture(p)
@@ -198,12 +200,16 @@ def test_f5_unmatched_owner_answer() -> None:
     assert concerns[0].observations[0].label == "unmatched"
 
 
-def test_f6_new_tenant_without_a_pr() -> None:
-    p = _picture(
-        has_crew_pr_ever=False, onboarded_at=NOW - timedelta(days=14), last_crew_merge_at=None
-    )
-    concerns = _concerns(p)
-    assert concerns and concerns[0].observations[0].reason == "no crew PR since onboarding"
+def test_f6_new_tenant_without_a_pr_and_nothing_due_is_not_a_failure() -> None:
+    p = _picture(onboarded_at=NOW - timedelta(days=14), last_crew_merge_at=None)
+    assert _concerns(p) == []
+
+
+def test_f6_new_tenant_with_a_due_deliverable_after_grace() -> None:
+    due = {"approved_deliverable_due": True, "due_items": ("order-1",), "last_crew_merge_at": None}
+    assert _concerns(_picture(onboarded_at=NOW - timedelta(hours=10), **due)) == []
+    late = _concerns(_picture(onboarded_at=NOW - timedelta(days=3), **due))
+    assert [c.observations[0].label for c in late] == ["crew_failure"]
 
 
 def test_f7_escalation_without_diagnosis_in_stage_1() -> None:
@@ -272,7 +278,7 @@ def test_owner_pause_suppresses_no_progress_only() -> None:
 
 
 def test_waiting_on_owner_is_labelled() -> None:
-    state, _ = classify_progress(_picture(proposal_awaiting_owner=True))
+    state, _ = classify_progress(_picture(proposal_awaiting_owner=True), NOW)
     assert state is ProgressState.WAITING_ON_OWNER
 
 

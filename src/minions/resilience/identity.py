@@ -64,25 +64,40 @@ class FailureId:
         return self.key is not None
 
 
+def _clean(values: tuple[str, ...]) -> list[str]:
+    return sorted({v.strip() for v in values if v.strip()})
+
+
 def _structured(ev: FailureEvidence) -> dict[str, object] | None:
-    if ev.kind == "test" and ev.check and ev.test_ids:
-        return {
-            "kind": "test",
-            "workflow": ev.workflow,
-            "check": ev.check,
-            "tests": sorted(set(ev.test_ids)),
-        }
-    if ev.kind == "dependency" and ev.package and ev.ranges:
-        return {
-            "kind": "dependency",
-            "package": ev.package.lower(),
-            "ranges": sorted(set(ev.ranges)),
-            "platform": ev.platform,
-        }
-    if ev.kind == "diagnostic" and ev.code and ev.subject:
-        return {"kind": "diagnostic", "code": ev.code, "subject": ev.subject}
-    if ev.kind == "job" and ev.failure_kind and ev.step:
-        return {"kind": "job", "failure_kind": ev.failure_kind, "step": ev.step}
+    """Every field the kind needs, non-blank; otherwise None (unknown).
+
+    Full test node ids are kept, parameters included. A dependency's
+    platform is required; ``*`` is the explicit, verified "any platform".
+    """
+    if ev.kind == "test":
+        tests = _clean(ev.test_ids)
+        if ev.workflow.strip() and ev.check.strip() and tests and all(t.strip() for t in ev.test_ids):
+            return {
+                "kind": "test",
+                "workflow": ev.workflow.strip(),
+                "check": ev.check.strip(),
+                "tests": tests,
+            }
+        return None
+    if ev.kind == "dependency":
+        ranges = _clean(ev.ranges)
+        if ev.package.strip() and ranges and ev.platform.strip():
+            return {
+                "kind": "dependency",
+                "package": ev.package.strip().lower(),
+                "ranges": ranges,
+                "platform": ev.platform.strip(),
+            }
+        return None
+    if ev.kind == "diagnostic" and ev.code.strip() and ev.subject.strip():
+        return {"kind": "diagnostic", "code": ev.code.strip(), "subject": ev.subject.strip()}
+    if ev.kind == "job" and ev.failure_kind.strip() and ev.step.strip():
+        return {"kind": "job", "failure_kind": ev.failure_kind.strip(), "step": ev.step.strip()}
     return None
 
 
@@ -92,6 +107,8 @@ def failure_id(ev: FailureEvidence) -> FailureId:
     fields = _structured(ev)
     if fields is None:
         return FailureId(key=None, display=display)
-    fields["source"] = ev.source
+    if not ev.source.strip():
+        return FailureId(key=None, display=display)
+    fields["source"] = ev.source.strip()
     blob = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     return FailureId(key=hashlib.sha256(blob.encode()).hexdigest(), display=display)

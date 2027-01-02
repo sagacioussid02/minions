@@ -8,7 +8,7 @@ kept as such and are never read as passing, zero or "no work".
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from minions.resilience.identity import FailureId
@@ -45,6 +45,11 @@ class CheckFact:
     name: str
     conclusion: str  # success | failure | pending | neutral | skipped | ...
     failure: FailureId | None = None
+    run_id: str = ""  # the pinned check run / workflow run receipt; "" = not pinned
+
+    @property
+    def pinned(self) -> bool:
+        return bool(self.run_id.strip()) and bool(self.sha.strip())
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,8 @@ class Attempt:
     at: datetime
     outcome: str  # failed | succeeded | withdrawn | replaced | created
     failure: FailureId | None = None
+    head_sha: str = ""  # provenance only, never part of the failure identity
+    run_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,11 +116,16 @@ class ProjectPicture:
     prs_read: ReadOutcome
     attempts: tuple[Attempt, ...]
     attempts_read: ReadOutcome
+    # How the delivery-state facts below were read. Until a loader reads them
+    # completely they prove nothing: defaults are not evidence of no work.
+    delivery_read: ReadOutcome = ReadOutcome.NOT_CONFIGURED
+    # Required checks on the default branch as (workflow, name); None = not
+    # known, so no "passing" claim can be made.
+    required_checks: tuple[tuple[str, str], ...] | None = None
     claims: tuple[ClaimFact, ...] = ()
     owner_inputs: tuple[OwnerInput, ...] = ()
     last_crew_merge_at: datetime | None = None
     onboarded_at: datetime | None = None
-    has_crew_pr_ever: bool = True
     # Delivery state inputs for no_progress (D2).
     approved_deliverable_due: bool = False
     due_items: tuple[str, ...] = ()  # items of the due deliverable
@@ -128,8 +140,21 @@ class ProjectPicture:
     knowledge_generation: str | None = None
     notes: tuple[str, ...] = field(default=())
 
+    def fresh(self, now: datetime, max_age: timedelta) -> bool:
+        """Read at or before ``now`` and no older than ``max_age``."""
+        return timedelta(0) <= now - self.read_at <= max_age
+
     def head_failure(self, workflow: str, name: str) -> CheckFact | None:
+        """A pinned failing check at the exact current default head."""
+        if self.head_checks_read is not ReadOutcome.COMPLETE or not self.head_sha:
+            return None
         for c in self.head_checks:
-            if c.workflow == workflow and c.name == name and c.conclusion == "failure":
+            if (
+                c.workflow == workflow
+                and c.name == name
+                and c.conclusion == "failure"
+                and c.pinned
+                and c.sha == self.head_sha
+            ):
                 return c
         return None
