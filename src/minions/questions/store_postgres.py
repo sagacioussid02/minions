@@ -16,18 +16,37 @@ class PostgresQuestionStore:
     """Backed by the ``questions`` table. Drop-in for ``QuestionStore``."""
 
     def save(self, question: QuestionRecord) -> None:
+        # Read, settle and write in ONE transaction (#833 r6): the r5
+        # shape read the existing row on one connection and wrote on a
+        # second, so a whole-record save from a stale snapshot could
+        # revert an answer that landed in between. The read takes the
+        # row's lock (SELECT ... FOR UPDATE), so a concurrent save of
+        # the same row waits and then re-reads the settled row. The
+        # settle is the write-boundary CAS the JSON store applies: a
+        # row the database already shows answered keeps its status,
+        # answer, answerer and answer time over an incoming copy that
+        # carries no answer; an explicit new answer still wins.
         with connect() as conn, conn.cursor() as cur:
             # #423: a notified question's text is frozen on every save.
             cur.execute(
-                "SELECT payload FROM questions WHERE id = %s",
+                "SELECT payload FROM questions WHERE id = %s FOR UPDATE",
                 (str(question.id),),
             )
             row = cur.fetchone()
             if row is not None:
                 raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-                question = freeze_question_text(QuestionRecord.model_validate(raw), question)
-        payload = question.model_dump(mode="json")
-        with connect() as conn, conn.cursor() as cur:
+                existing = QuestionRecord.model_validate(raw)
+                question = freeze_question_text(existing, question)
+                if existing.answer is not None and question.answer is None:
+                    question = question.model_copy(
+                        update={
+                            "status": existing.status,
+                            "answer": existing.answer,
+                            "answered_by": existing.answered_by,
+                            "answered_at": existing.answered_at,
+                        }
+                    )
+            payload = question.model_dump(mode="json")
             cur.execute(
                 """
                 INSERT INTO questions (
@@ -186,13 +205,17 @@ class PostgresQuestionStore:
         expected_filed: int,
     ) -> bool:
         """File a guardrail question only if its incident's filed count is
-        still exactly ``expected_filed`` (#833 r3).
+        still exactly ``expected_filed`` (#833 r3) — and no other incident
+        is live for the decision (#833 r6).
 
-        One transaction: an advisory lock keyed by the incident serializes
-        competing filers, the count is re-read under it, and the insert
-        lands only when the count still matches what the caller read — a
-        filing that landed in between refuses this one instead of minting
-        a second follow-up. The count mirrors the filer's own incident
+        One transaction: an advisory lock keyed by the DECISION and asker
+        role serializes competing filers (r3 keyed it by incident, so two
+        distinct incidents for one decision took different locks and both
+        inserted), the live guard and the count are re-read under it, and
+        the insert lands only when both still hold — while a different
+        incident's question is live for the decision, a new incident files
+        nothing, exactly the guard the filer itself applies from its
+        (possibly stale) read. The count mirrors the filer's own incident
         accounting: rows stamped with the same incident key, except copies
         the sweep withdrew as duplicates of a standing row (they never
         asked anything themselves). Returns True when the question was
@@ -202,8 +225,27 @@ class PostgresQuestionStore:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"guardrail:{incident_key}",),
+                (f"guardrail:{question.related_decision_id}:{question.asker_role}",),
             )
+            cur.execute(
+                """
+                SELECT count(*) FROM questions
+                WHERE payload->>'related_decision_id' = %s
+                  AND payload->>'asker_role' = %s
+                  AND status IN ('open', 'escalated', 'asked')
+                  AND COALESCE(payload->'filed_snapshot'->>'incident_key', '') <> %s
+                  AND id <> %s
+                """,
+                (
+                    str(question.related_decision_id),
+                    question.asker_role,
+                    incident_key,
+                    str(question.id),
+                ),
+            )
+            row = cur.fetchone()
+            if row is not None and int(row[0]) > 0:
+                return False
             cur.execute(
                 """
                 SELECT count(*) FROM questions

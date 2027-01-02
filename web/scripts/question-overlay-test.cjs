@@ -773,6 +773,13 @@ function mountQuestionOverlay(fetchImpl) {
     texts,
     textarea,
     answerButton,
+    timeoutsPending: () => timeouts.size,
+    fireTimeouts: async () => {
+      const cbs = [...timeouts.values()];
+      timeouts.clear();
+      for (const cb of cbs) cb();
+      await settle();
+    },
     fireFocus: async () => { for (const fn of [...focusHandlers]) fn(); await settle(); },
     type: async (value) => { textarea().props.onChange({ target: { value } }); await settle(); },
     clickAnswer: async () => { answerButton().props.onClick(); await settle(); },
@@ -787,15 +794,34 @@ function mountQuestionOverlay(fetchImpl) {
 // The overlay's fetches, served from the real snapshot SQL; an answer
 // settles its row in the table, as the route does.
 function overlayFetch(pg, posts, control = {}) {
+  // #833 r6 controls: hold waiting reads open (deferWaiting/releaseWaiting),
+  // count them (waitingFetches), and rewrite the projected snooze expiry to
+  // one fixed value on every snapshot (snoozeRewrite) — a browser whose
+  // clock is ahead of the server's sees the same expiry as due forever.
+  control.waitingResolvers = [];
+  control.releaseWaiting = () => {
+    const rs = control.waitingResolvers.splice(0);
+    for (const r of rs) r();
+  };
   return async (url, init) => {
     if (url.startsWith("/api/questions/waiting")) {
+      control.waitingFetches = (control.waitingFetches ?? 0) + 1;
       const params = new URLSearchParams(url.slice(url.indexOf("?") + 1));
       const req = {};
       if (params.get("only")) req.only = params.get("only");
       if (params.get("after_q")) req.questions = params.get("after_q");
       if (params.get("after_m")) req.merges = params.get("after_m");
       const load = await ov.loadWaiting(pg.tagged, TID, req);
-      return { ok: true, status: 200, json: async () => load };
+      if (control.snoozeRewrite && load.counts.nextSnooze) {
+        load.counts = { ...load.counts, nextSnooze: control.snoozeRewrite };
+      }
+      const respond = () => ({ ok: true, status: 200, json: async () => load });
+      if (control.deferWaiting) {
+        return new Promise((resolve) => {
+          control.waitingResolvers.push(() => resolve(respond()));
+        });
+      }
+      return respond();
     }
     if (url === "/api/questions/answer") {
       const body = JSON.parse(init.body);
@@ -918,5 +944,58 @@ test("the answer post is bound to the question on the card (#833 r5)", async (t)
   await ui.type("A direct answer for Q2");
   await ui.clickAnswer();
   assert.deepEqual(posts, [{ question_id: q2, answer: "A direct answer for Q2" }]);
+  await pg.db.close();
+});
+
+test("a pending refresh keeps the card on screen, draft and all (#833 r6)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  await seedSnoozedPair(pg);
+  const posts = [];
+  const control = {};
+  const ui = mountQuestionOverlay(overlayFetch(pg, posts, control));
+  await ui.settle();
+  assert.ok(ui.texts().includes("Q2: the question on the card"));
+  await ui.type("Q2's draft, mid-refresh");
+  // The next re-read hangs (a slow network). While it is pending, the
+  // refresh the snooze watch triggers must not blank the card: on r5 the
+  // restart reset the rows before the fetch and the card — the textarea
+  // the owner may be focused in — unmounted until the read landed.
+  control.deferWaiting = true;
+  await ui.fireFocus();
+  assert.ok(ui.texts().includes("Q2: the question on the card"));
+  assert.equal(ui.textarea()?.props.value, "Q2's draft, mid-refresh");
+  control.releaseWaiting();
+  await ui.settle();
+  assert.ok(ui.texts().includes("Q2: the question on the card"));
+  assert.equal(ui.textarea().props.value, "Q2's draft, mid-refresh");
+  await pg.db.close();
+});
+
+test("a browser ahead of the server arms each snooze expiry once (#833 r6)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  await seedSnoozedPair(pg);
+  const posts = [];
+  // The server projects Q1's snooze expiry; this browser's clock is
+  // already past it, so every snapshot it holds reports the same expiry
+  // as due — the shape that looped on r5.
+  const ahead = new Date(Date.now() - 60e3).toISOString();
+  const control = { snoozeRewrite: ahead };
+  const ui = mountQuestionOverlay(overlayFetch(pg, posts, control));
+  await ui.settle();
+  assert.ok(ui.texts().includes("Q2: the question on the card"));
+  // A wake timer is armed for the projected expiry.
+  assert.equal(ui.timeoutsPending(), 1);
+  // It fires: one restart, one re-read. The new snapshot projects the
+  // SAME expiry (the server's clock has not reached it), so no second
+  // timer may be armed for it — on r5 the effect re-armed on every
+  // snapshot and the overlay re-read in a loop.
+  await ui.fireTimeouts();
+  assert.equal(ui.timeoutsPending(), 0);
+  const fetches = control.waitingFetches;
+  await ui.fireTimeouts();
+  assert.equal(control.waitingFetches, fetches);
+  assert.ok(ui.texts().includes("Q2: the question on the card"));
   await pg.db.close();
 });

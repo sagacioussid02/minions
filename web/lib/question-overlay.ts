@@ -170,6 +170,20 @@ export function snoozeRefreshDelay(counts: QuestionsWaiting | null | undefined, 
 }
 
 /**
+ * The identity of the projected snooze expiry a wake timer is armed for
+ * (#833 r6): the expiry value itself, or null when nothing valid is
+ * projected. A browser whose clock runs ahead of the server's sees the
+ * same expiry as due in every snapshot it holds; arming is keyed by this
+ * value so that expiry gets exactly one wake — a DIFFERENT projected
+ * expiry (a new snooze, a moved deadline) is a different key and arms
+ * afresh.
+ */
+export function snoozeExpiryKey(counts: QuestionsWaiting | null | undefined): string | null {
+  if (!counts?.nextSnooze) return null;
+  return Number.isFinite(Date.parse(counts.nextSnooze)) ? counts.nextSnooze : null;
+}
+
+/**
  * Whether any snooze is in force — the server projects a wake moment, or
  * this browser holds a put-away of its own (#833 r4). While one is, a
  * deadline shortened AFTER the last read is invisible in the counts

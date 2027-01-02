@@ -121,11 +121,74 @@ def test_conditional_filing_recounts_at_insert(store) -> None:  # type: ignore[n
         filed_snapshot={"incident_key": "inc-1", "follow_up": True},
     )
     store.save(dup)
+    # r6 (Dot probe 2): the withdrawn copy's exclusion is proven against
+    # inc-1's own count — first + follow-up = 2, the dup not counted —
+    # NOT by filing a new incident: while inc-1's follow-up is live, the
+    # decision-wide live guard refuses a different incident outright
+    # (the r5 form of this step filed inc-2 here, which is exactly the
+    # cross-incident insert the r6 hold rejects).
     third = _q(
         related_decision_id=decision_id,
         filed_snapshot={"incident_key": "inc-2", "follow_up": False},
     )
-    assert store.file_guardrail_question(third, incident_key="inc-2", expected_filed=0)
+    assert not store.file_guardrail_question(third, incident_key="inc-2", expected_filed=0)
+    another = _q(
+        related_decision_id=decision_id,
+        filed_snapshot={"incident_key": "inc-1", "follow_up": True},
+    )
+    assert store.file_guardrail_question(another, incident_key="inc-1", expected_filed=2)
+
+
+def test_conditional_filing_refuses_a_second_live_incident_postgres(store) -> None:  # type: ignore[no-untyped-def]
+    """Dot r6 probe 2 (Postgres store): the r3 advisory lock was keyed by
+    incident, so two distinct incidents for one decision took different
+    locks and both inserted live rows even sequentially after stale
+    reads. The lock is decision-scoped now and the live guard is
+    re-checked in the same transaction."""
+    decision_id = uuid4()
+    a = _q(
+        related_decision_id=decision_id,
+        filed_snapshot={"incident_key": "incident-a", "follow_up": False},
+    )
+    assert store.file_guardrail_question(a, incident_key="incident-a", expected_filed=0)
+    b = _q(
+        related_decision_id=decision_id,
+        filed_snapshot={"incident_key": "incident-b", "follow_up": False},
+    )
+    assert not store.file_guardrail_question(b, incident_key="incident-b", expected_filed=0)
+    assert len(store.list_for_decision(decision_id, "engineer_guardrail")) == 1
+
+    # Once A's question is answered, B's first filing is a normal ask.
+    answered = store.get(a.id)
+    assert answered is not None
+    answered.status = QuestionStatus.ANSWERED
+    answered.answer = "Drop it."
+    store.save(answered)
+    assert store.file_guardrail_question(b, incident_key="incident-b", expected_filed=0)
+
+
+def test_a_stale_save_never_reverts_an_answer_postgres(store) -> None:  # type: ignore[no-untyped-def]
+    """Dot r6 (Postgres store): a whole-record save from a snapshot taken
+    before the owner's answer must not revert the answer — the read,
+    settle and write happen in one transaction under the row's lock."""
+    q = _q()
+    store.save(q)
+    stale = store.get(q.id)
+    assert stale is not None
+
+    fresh = store.get(q.id)
+    assert fresh is not None
+    fresh.status = QuestionStatus.ANSWERED
+    fresh.answer = "do not proceed"
+    fresh.answered_by = "operator"
+    store.save(fresh)
+
+    stale.status = QuestionStatus.ASKED
+    store.save(stale)
+    after = store.get(q.id)
+    assert after is not None
+    assert after.status == QuestionStatus.ANSWERED
+    assert after.answer == "do not proceed"
 
 
 def test_a_stale_sweep_save_preserves_the_snooze_postgres(store) -> None:  # type: ignore[no-untyped-def]

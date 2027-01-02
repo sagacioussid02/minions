@@ -647,6 +647,203 @@ def test_a_stale_sweep_save_preserves_the_snooze_file_store(tmp_path: Path) -> N
     assert final is not None and final.status == QuestionStatus.ANSWERED
 
 
+class _AnswerLandsInsideAppend(QuestionStore):
+    """Dot r6 probe 1: a second store instance on the same file answers
+    the question from inside the first store's append write — the
+    interleaving that lost the answer on r5's unlocked whole-file
+    read-modify-write, regardless of the write's atomic replacement."""
+
+    def __init__(self, path: Path, owner_write) -> None:  # noqa: ANN001 — a test double
+        super().__init__(path)
+        self._owner_write = owner_write
+        self._armed = True
+
+    def _save_all(self, data) -> None:  # noqa: ANN001
+        if self._armed:
+            self._armed = False
+            self._owner_write()
+        super()._save_all(data)
+
+
+def test_an_answer_landing_inside_an_append_is_never_lost(tmp_path: Path) -> None:
+    """The append's whole-file write must not carry its stale snapshot of
+    the row over an answer that landed while the write was in flight:
+    the answer stands, the row is answered, and the appended context
+    stands too."""
+    d = _decision()
+    seed = _store(tmp_path)
+    _escalate_blocked_run(seed, d, None, "first stop", diagnostic="diag one")
+    (q0,) = seed.list_all()
+
+    other = _store(tmp_path)  # a second instance on the same file
+
+    def owner_answers() -> None:
+        q = other.get(q0.id)
+        assert q is not None
+        q.status = QuestionStatus.ANSWERED
+        q.answer = "do not proceed"
+        q.answered_by = "operator"
+        other.save(q)
+
+    questions = _AnswerLandsInsideAppend(tmp_path / "questions.json", owner_answers)
+    assert questions.append_context_if_live(
+        q0.id, "diag two", related_decision_id=d.id, asker_role="engineer_guardrail"
+    )
+    after = questions.get(q0.id)
+    assert after is not None
+    assert after.status == QuestionStatus.ANSWERED
+    assert after.answer == "do not proceed"
+    assert "diag two" in (after.context or "")
+
+
+def test_a_stale_whole_record_save_never_reverts_an_answer(tmp_path: Path) -> None:
+    """Dot r6: status/answer CAS on stale whole-record updates. A writer
+    holding a snapshot from before the owner's answer must not revert
+    the answer when its own unrelated change is saved back whole."""
+    questions = _store(tmp_path)
+    d = _decision()
+    _escalate_blocked_run(questions, d, None, "first stop", diagnostic="diag one")
+    (q,) = questions.list_all()
+    stale = questions.get(q.id)
+    assert stale is not None
+
+    fresh = questions.get(q.id)
+    assert fresh is not None
+    fresh.status = QuestionStatus.ANSWERED
+    fresh.answer = "do not proceed"
+    fresh.answered_by = "operator"
+    questions.save(fresh)
+
+    # The stale snapshot moves an unrelated field (the sweep's adoption
+    # is the standing example) and is saved back whole.
+    stale.status = QuestionStatus.ASKED
+    questions.save(stale)
+    after = questions.get(q.id)
+    assert after is not None
+    assert after.status == QuestionStatus.ANSWERED
+    assert after.answer == "do not proceed"
+
+
+def test_conditional_filing_refuses_a_second_live_incident(tmp_path: Path) -> None:
+    """Dot r6 probe 2: the conditional filing counted only its own
+    incident, so a filer working from a stale read (expected_filed=0 for
+    a NEW incident) inserted a second live question next to a standing
+    one. The store re-checks the decision-wide live guard in the same
+    write: while a different incident's question is live for the
+    decision, a new incident files nothing."""
+    from minions.models.question import LIVE_STATUSES
+    from minions.questions.ask import ask, blocks_decision
+
+    questions = _store(tmp_path)
+    d = _decision()
+
+    def _record(incident: str) -> QuestionRecord:
+        return ask(
+            project=d.project,
+            asker_role="engineer_guardrail",
+            asker_agent_id="engineer@sidspace",
+            question=f"The engineer was stopped on {d.summary} and opened no PR.",
+            context="Why it stopped: a block",
+            why="w",
+            default="d",
+            blocks=blocks_decision(d.id),
+            related_decision_id=d.id,
+            escalate="a guardrail blocked the sprint's work",
+            authority="owner",
+            filed_snapshot={"incident_key": incident, "follow_up": False},
+        )
+
+    assert questions.file_guardrail_question(
+        _record("incident-a"), incident_key="incident-a", expected_filed=0
+    )
+    # A stale-read filer for a different incident: its own incident count
+    # is still 0, but incident A's question is live for this decision.
+    assert not questions.file_guardrail_question(
+        _record("incident-b"), incident_key="incident-b", expected_filed=0
+    )
+    live = [
+        q
+        for q in questions.list_for_decision(d.id, "engineer_guardrail")
+        if q.status in LIVE_STATUSES
+    ]
+    assert len(live) == 1
+
+    # Once A's question is answered, B's first filing is a normal ask.
+    (a,) = questions.list_all()
+    a.status = QuestionStatus.ANSWERED
+    a.answer = "Drop it."
+    questions.save(a)
+    assert questions.file_guardrail_question(
+        _record("incident-b"), incident_key="incident-b", expected_filed=0
+    )
+
+
+def test_cause_key_keeps_distinct_claim_failures_apart() -> None:
+    """Dot r6 probe 3: the old key split the diagnostic on '; ' and kept
+    only the first 'reason:' fragment, so two claim failures whose
+    reasons differ after an embedded '; ' collapsed to one incident and
+    the second block was never asked about."""
+    from minions.scheduled.execute_approved import _guardrail_cause_key
+
+    a = "claim check failed twice; no PR opened: claim A missing"
+    b = "claim check failed twice; no PR opened: claim B missing"
+    assert _guardrail_cause_key(a, f"reason: {a}") != _guardrail_cause_key(b, f"reason: {b}")
+
+    fa = "claim check failed twice; no PR opened: [claim-1] the README example is missing"
+    fb = "claim check failed twice; no PR opened: [claim-1] the CI workflow is missing"
+    diag_a = (
+        f"project: sidspace; decision: x; task: t; reason: {fa}; "
+        "claims: [claim-1] the README example is missing; rejected paths: .env.example"
+    )
+    diag_b = (
+        f"project: sidspace; decision: x; task: t; reason: {fb}; "
+        "claims: [claim-1] the CI workflow is missing; rejected paths: .env.example"
+    )
+    assert _guardrail_cause_key(fa, diag_a) != _guardrail_cause_key(fb, diag_b)
+
+
+def test_cause_key_ignores_gate_output_timing() -> None:
+    """Dot r6 probe 4: a preflight reason embeds the gate output, whose
+    timings change on every run. Keying on the raw reason made every
+    pass a brand-new incident, so the follow-up bound never bit and the
+    owner was asked again and again about the same block."""
+    from minions.scheduled.execute_approved import _guardrail_cause_key
+
+    def reason(timing: str) -> str:
+        return (
+            "preflight failed on step 'tests' after 3 correction attempts"
+            " — operator action required\n\nCommand: pytest -q\n"
+            "Gate output:\nFAILED tests/test_x.py::test_y - assert 1 == 2\n"
+            f"1 failed, 3 passed in {timing}"
+        )
+
+    def diag(r: str) -> str:
+        return (
+            f"project: p; decision: d; task: t (1); reason: {r}; "
+            "claims: unavailable — no claim violation was recorded for this run; "
+            "rejected paths: unavailable — no rejected path was recorded for this run"
+        )
+
+    assert _guardrail_cause_key(reason("0.10s"), diag(reason("0.10s"))) == _guardrail_cause_key(
+        reason("0.20s"), diag(reason("0.20s"))
+    )
+    # The no-diagnostic fallback normalizes the same way.
+    assert _guardrail_cause_key(reason("0.10s"), None) == _guardrail_cause_key(
+        reason("0.20s"), None
+    )
+    # A different failing step is still a different cause.
+    other = reason("0.10s").replace("step 'tests'", "step 'lint'")
+    assert _guardrail_cause_key(other, diag(other)) != _guardrail_cause_key(
+        reason("0.10s"), diag(reason("0.10s"))
+    )
+    # And a different rejected path is still a different cause.
+    env = "project: sidspace; reason: claim check failed; rejected paths: .env.example"
+    ci = "project: sidspace; reason: claim check failed; rejected paths: .github/workflows/ci.yml"
+    assert _guardrail_cause_key("claim check failed", env) != _guardrail_cause_key(
+        "claim check failed", ci
+    )
+
+
 def test_append_context_if_live_guards_identity_and_state(tmp_path: Path) -> None:
     """The store contract under the filer: the append lands only on the
     addressed, still-live, still-unanswered row, and touches nothing but

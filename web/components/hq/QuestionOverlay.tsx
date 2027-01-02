@@ -16,6 +16,7 @@ import {
   pageRequest,
   positionWords,
   requestParams,
+  snoozeExpiryKey,
   snoozeRefreshDelay,
   snoozeRefreshDue,
   snoozeWatchActive,
@@ -83,6 +84,15 @@ export function QuestionOverlay() {
   const [drafts, setDrafts] = useState<AnswerDrafts>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The card last shown, with the counts it was shown under (#833 r6).
+  // A refresh restarts the read from page one, so until the re-read lands
+  // there is no row the overlay may show — and returning nothing in
+  // between unmounted the card, taking the owner's focus (and the
+  // textarea's DOM node) with it. While a re-read is pending the last
+  // card stays mounted exactly as it was; the fresh read replaces it the
+  // moment it can show a row. Cleared when its question is answered or
+  // put away, so a settled question never lingers as the fallback.
+  const shownRef = useRef<{ q: WaitingQuestion; counts: OverlayState["counts"] } | null>(null);
 
   // #804 r3 (Dot): each kind keeps its own place and a done kind is never
   // read again; the top row shows only once no unread row can outrank it
@@ -193,12 +203,23 @@ export function QuestionOverlay() {
   }, [ready, refreshExpired]);
 
   // Re-read at the projected expiry itself, not just on the next focus or
-  // timer tick (#833 r3).
+  // timer tick (#833 r3). Each projected expiry is armed once (#833 r6):
+  // a browser whose clock runs ahead of the server's sees the same expiry
+  // as due in every snapshot, and the r5 effect re-armed a timer for it on
+  // every snapshot — the wake fired, re-read, and re-armed forever. The
+  // fired expiry is remembered by value; only a different projection arms
+  // again.
+  const firedSnoozeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ready) return;
+    const key = snoozeExpiryKey(state.counts);
+    if (key === null || firedSnoozeRef.current === key) return;
     const delay = snoozeRefreshDelay(state.counts, Date.now());
     if (delay === null) return;
-    const t = setTimeout(refreshExpired, delay + 250);
+    const t = setTimeout(() => {
+      firedSnoozeRef.current = key;
+      refreshExpired();
+    }, delay + 250);
     return () => clearTimeout(t);
   }, [ready, state.counts, refreshExpired]);
 
@@ -214,6 +235,10 @@ export function QuestionOverlay() {
 
   const hide = useCallback(
     (id: string) => {
+      // A put-away question is gone, not pending: it must not resurface
+      // as the refresh fallback while the reads it triggers are in
+      // flight (#833 r6).
+      if (shownRef.current?.q.id === id) shownRef.current = null;
       // Put it away at once, provisionally until the longest snooze the
       // server grants; the persisted deadline replaces the provisional
       // one when the save lands.
@@ -261,6 +286,10 @@ export function QuestionOverlay() {
         // the refresh has put another question — with its own draft typed
         // in the meantime — on the card (#833 r5).
         setDrafts((cur) => withoutDraft(cur, q.id));
+        // The answered question is settled, not pending: it must not
+        // resurface as the refresh fallback while the re-read it triggers
+        // is in flight (#833 r6).
+        if (shownRef.current?.q.id === q.id) shownRef.current = null;
         // Read the counts and rows again from the start rather than guess them.
         setState((cur) => freshState(cur));
       } catch (e) {
@@ -274,8 +303,17 @@ export function QuestionOverlay() {
 
   if (INBOX_PATHS.some((p) => pathname?.startsWith(p))) return null;
   const stalled = state.stalls >= MAX_STALLS;
-  const q = topToShow(state, activeHidden);
-  const counts = state.counts;
+  const live = topToShow(state, activeHidden);
+  if (live) shownRef.current = { q: live, counts: state.counts };
+  // While a re-read is pending — the fresh state a refresh restarts into,
+  // or a read in flight — the last shown card stays mounted (#833 r6,
+  // shownRef above). An error or a stall is NOT pending: the aside below
+  // keeps precedence, exactly as before.
+  const pending =
+    !live && !loadError && !stalled && (loading || kindsToRead(state, activeHidden).length > 0);
+  const shown = pending ? shownRef.current : null;
+  const q = live ?? shown?.q ?? null;
+  const counts = live ? state.counts : (shown?.counts ?? state.counts);
   if (!q) {
     if (!loadError && !stalled) return null;
     return (

@@ -387,30 +387,104 @@ def _guardrail_plan_fingerprint(decision: Decision) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+# The diagnostic's field labels (#833 r6). blocked_diagnostic joins its
+# fields with "; ", but a field's VALUE can contain "; " too — a claim
+# failure's reason embeds the formatted claims, which are themselves
+# "; "-joined. Splitting on the bare separator and keeping the first
+# "reason:" fragment therefore cut such a reason at its first embedded
+# "; ", and two DIFFERENT claim failures whose reasons agree up to that
+# point collapsed into one incident (the second block was never asked
+# about). Fields are split only where "; " is followed by a known label.
+_DIAGNOSTIC_FIELD_LABELS = (
+    "rejected paths",
+    "preflight step",
+    "preflight command",
+    "preflight output",
+    "public-API violations",
+    "project",
+    "decision",
+    "task",
+    "reason",
+    "claims",
+    "preflight",
+)
+
+
+def _diagnostic_fields(diagnostic: str) -> dict[str, str]:
+    """Parse a blocked-run diagnostic into its labelled fields (#833 r6).
+
+    Splits only at ``"; "`` boundaries that start a known field, so a
+    value containing ``"; "`` (an embedded claim list, joined API
+    violations) stays whole inside its own field.
+    """
+    import re
+
+    boundary = re.compile(
+        r";\s+(?=(?:" + "|".join(re.escape(label) for label in _DIAGNOSTIC_FIELD_LABELS) + r"):)"
+    )
+    fields: dict[str, str] = {}
+    for part in boundary.split(diagnostic):
+        for label in _DIAGNOSTIC_FIELD_LABELS:
+            prefix = f"{label}:"
+            if part.startswith(prefix):
+                fields.setdefault(label, part[len(prefix) :].strip())
+                break
+    return fields
+
+
+def _stable_cause_text(text: str) -> str:
+    """A block cause with its per-run noise removed (#833 r6).
+
+    A preflight skip reason embeds the gate's raw output after a
+    ``Gate output:`` marker, and the output carries timings that change
+    on every pass (``1 failed, 3 passed in 0.10s``) — keying on the raw
+    reason made every pass a brand-new incident, so the follow-up bound
+    never bit and the owner was re-asked forever. The output is not
+    identity: the cause is what failed (the step, the command, the
+    verdict line before the marker), so the text is cut at the marker
+    and any remaining durations and timestamps are normalized away.
+    Distinct failures keep distinct text — a different failing step, a
+    different missing claim — and key differently.
+    """
+    import re
+
+    text = text.split("Gate output:", 1)[0]
+    text = re.sub(
+        r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b",
+        "<time>",
+        text,
+    )
+    text = re.sub(
+        r"\b\d+(?:\.\d+)?\s*(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|s)\b",
+        "<duration>",
+        text,
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
     """Stable key for WHAT stopped the run — the incident's other half.
 
-    The diagnostic is one ``"; "``-joined line per field (see
-    :func:`blocked_diagnostic`); most of it is per-run noise (task ids,
-    preflight output). Two segments name the block itself and are stable
-    across passes for the same block: the run's stated ``reason:`` and the
-    ``rejected paths:`` it was stopped on. A different protected path (or a
-    different stated reason) is a different block and must key differently;
-    the same block re-checked an hour later keys the same.
+    The cause is the run's stated reason plus the rejected paths it was
+    stopped on, read from the diagnostic's labelled fields (see
+    :func:`_diagnostic_fields`) and normalized by
+    :func:`_stable_cause_text`. A different protected path, a different
+    failing step, or a different failed claim is a different block and
+    keys differently; the same block re-checked an hour later — gate
+    timings and all — keys the same (#833 r6: the r5 key split the
+    reason at its first embedded ``"; "``, collapsing distinct claim
+    failures into one incident, and keyed on raw gate output, so
+    timing variance minted a new incident every pass).
     """
     import hashlib
     import re
 
-    segments: list[str] = []
-    if diagnostic:
-        for label in ("reason:", "rejected paths:"):
-            for segment in diagnostic.split("; "):
-                if segment.startswith(label):
-                    segments.append(segment.strip())
-                    break
-    if not segments:
-        segments.append(f"reason: {reason}")
-    joined = "\n".join(re.sub(r"\s+", " ", s) for s in segments)
+    fields = _diagnostic_fields(diagnostic) if diagnostic else {}
+    segments = [f"reason: {_stable_cause_text(fields.get('reason') or reason)}"]
+    rejected = fields.get("rejected paths")
+    if rejected:
+        segments.append(f"rejected paths: {re.sub(r'\s+', ' ', rejected).strip()}")
+    joined = "\n".join(segments)
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
