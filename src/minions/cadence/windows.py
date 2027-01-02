@@ -16,6 +16,7 @@ authorizes an effect by itself (the fenced claim and the plan revision do).
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -79,16 +80,18 @@ class LogicalWindow:
     def digest(self) -> str:
         """Binds a record to this exact immutable definition (scope, index,
         UTC bounds, cadence and its version), not just to the key."""
-        blob = "|".join(
-            (
+        blob = json.dumps(
+            [
+                "window",
                 self.tenant_id,
                 self.project_id,
-                str(self.index),
+                self.index,
                 self.start.isoformat(),
                 self.end.isoformat(),
-                str(self.cadence_hours),
+                self.cadence_hours,
                 self.cadence_version,
-            )
+            ],
+            separators=(",", ":"),
         )
         return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -126,13 +129,15 @@ class PlanAuthorization:
     """An approved plan revision bound to one window definition, under one
     fence. The store still compares fence and revision at write time."""
 
+    window: WindowKey
     window_digest: str
     plan_revision: str
     fence_epoch: int
 
     def valid_for(self, window: LogicalWindow) -> bool:
         return (
-            self.window_digest == window.digest
+            self.window == window.key
+            and self.window_digest == window.digest
             and bool(self.plan_revision.strip())
             and self.fence_epoch >= 1
         )

@@ -33,7 +33,7 @@ class CarryRef:
     origin_window: int
     work_id: str  # canonical work id
     seat: str | None  # owning seat pinned at close
-    claim_id: str  # the old claim/attempt receipt the item was under at close
+    claim_id: str | None  # the claim receipt at close; None = verified never claimed
     state: CarryState = CarryState.REFERENCED
     reason: str = ""
 
@@ -60,6 +60,9 @@ class OpenItem:
     seat: str | None
     finished: bool | None  # None = state could not be read at the cutoff
     claim_id: str = ""  # the claim/attempt receipt at the cutoff
+    # True = claimed under claim_id; False = verified never claimed (e.g.
+    # owner-held, not yet dispatched); None = the claim state is unknown.
+    claimed: bool | None = True
 
 
 @dataclass(frozen=True)
@@ -92,12 +95,25 @@ def references_at_close(
         states = {it.finished for it in its}
         seats = {it.seat for it in its}
         claims = {it.claim_id.strip() for it in its}
+        claimed = {it.claimed for it in its}
         if None in states:
             conflicts.append(CarryConflict(repo, work, "state unreadable at cutoff"))
         elif len(states) > 1:
             conflicts.append(CarryConflict(repo, work, "finished and unfinished records"))
         elif len(seats) > 1:
             conflicts.append(CarryConflict(repo, work, "conflicting owning seats"))
+        elif states == {False} and (None in claimed or len(claimed) > 1):
+            conflicts.append(CarryConflict(repo, work, "claim state unknown or conflicting"))
+        elif states == {False} and claimed == {False}:
+            if claims != {""}:
+                conflicts.append(CarryConflict(repo, work, "never-claimed item names a claim"))
+            else:
+                # Verified never claimed: an inert reference. It transfers
+                # nothing and never hands off; starting it needs its own
+                # admission under the right authority.
+                refs.append(
+                    CarryRef(tenant_id, project_id, repo, origin_window, work, its[0].seat, None)
+                )
         elif states == {False} and (len(claims) != 1 or "" in claims):
             conflicts.append(CarryConflict(repo, work, "no single claim receipt at cutoff"))
         elif states == {False}:
@@ -131,6 +147,7 @@ def may_handoff(ref: CarryRef, proof: HandoffProof) -> bool:
     stay with the store; this only refuses what must never happen."""
     return (
         ref.state is CarryState.REFERENCED
+        and ref.claim_id is not None
         and (proof.tenant_id, proof.project_id, proof.repo_id)
         == (ref.tenant_id, ref.project_id, ref.repo_id)
         and proof.target_window > ref.origin_window
