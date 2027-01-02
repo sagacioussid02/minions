@@ -1,14 +1,18 @@
 """Carry-over references and handoff (sprint-cadence-followups D4).
 
 The terminal close writes one durable reference per unfinished item; a
-reference transfers nothing. The lifecycle handoff (T11) may run only when
-the target is a started Sprint and the old claim is relinquished or
-terminal. A reference whose work merged or ended legitimately is fulfilled
-and never eligible for another run.
+reference transfers nothing. Items are scoped to tenant, project and
+repository; a work id with conflicting state (finished and unfinished,
+two owners, or unreadable) yields a recorded conflict and no live
+reference. The lifecycle handoff (T11) may run only on a typed proof bound
+to the same scope and a newer started window, after the reference's own old
+claim ended. A fulfilled, dropped or handed-off reference never hands off
+again.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -25,18 +29,22 @@ class CarryState(StrEnum):
 class CarryRef:
     tenant_id: str
     project_id: str
+    repo_id: str
     origin_window: int
     work_id: str  # canonical work id
-    seat: str | None  # owning seat at close
+    seat: str | None  # owning seat pinned at close
     state: CarryState = CarryState.REFERENCED
     reason: str = ""
 
     @property
-    def key(self) -> tuple[str, str, int, str]:
-        return (self.tenant_id, self.project_id, self.origin_window, self.work_id)
+    def key(self) -> tuple[str, str, str, int, str]:
+        return (self.tenant_id, self.project_id, self.repo_id, self.origin_window, self.work_id)
 
     def fulfilled(self) -> CarryRef:
         return replace(self, state=CarryState.FULFILLED)
+
+    def handed_off(self) -> CarryRef:
+        return replace(self, state=CarryState.HANDED_OFF)
 
     def dropped(self, reason: str) -> CarryRef:
         if not reason.strip():
@@ -46,27 +54,77 @@ class CarryRef:
 
 @dataclass(frozen=True)
 class OpenItem:
+    repo_id: str
     work_id: str
     seat: str | None
-    finished: bool
+    finished: bool | None  # None = state could not be read at the cutoff
+
+
+@dataclass(frozen=True)
+class CarryConflict:
+    repo_id: str
+    work_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CloseRefs:
+    refs: tuple[CarryRef, ...]
+    conflicts: tuple[CarryConflict, ...]
 
 
 def references_at_close(
     tenant_id: str, project_id: str, origin_window: int, items: Iterable[OpenItem]
-) -> list[CarryRef]:
-    """One reference per unfinished item, de-duplicated by key (a replayed
-    close yields the same keys)."""
-    refs: dict[tuple[str, str, int, str], CarryRef] = {}
+) -> CloseRefs:
+    """One reference per unfinished item, keyed by scope and work id. A
+    replayed close yields the same keys; conflicting or unreadable state
+    yields a conflict and no reference."""
+    grouped: dict[tuple[str, str], list[OpenItem]] = defaultdict(list)
     for it in items:
-        if it.finished:
-            continue
-        ref = CarryRef(tenant_id, project_id, origin_window, it.work_id, it.seat)
-        refs.setdefault(ref.key, ref)
-    return sorted(refs.values(), key=lambda r: r.work_id)
+        if not it.repo_id.strip() or not it.work_id.strip():
+            raise ValueError("a carried item needs its repository and work id")
+        grouped[(it.repo_id, it.work_id)].append(it)
+    refs: list[CarryRef] = []
+    conflicts: list[CarryConflict] = []
+    for (repo, work), its in sorted(grouped.items()):
+        states = {it.finished for it in its}
+        seats = {it.seat for it in its}
+        if None in states:
+            conflicts.append(CarryConflict(repo, work, "state unreadable at cutoff"))
+        elif len(states) > 1:
+            conflicts.append(CarryConflict(repo, work, "finished and unfinished records"))
+        elif len(seats) > 1:
+            conflicts.append(CarryConflict(repo, work, "conflicting owning seats"))
+        elif states == {False}:
+            refs.append(CarryRef(tenant_id, project_id, repo, origin_window, work, its[0].seat))
+    return CloseRefs(tuple(refs), tuple(conflicts))
 
 
-def may_handoff(ref: CarryRef, *, target_started: bool, old_claim_terminal: bool) -> bool:
-    """T11 may run only for a still-referenced item, into a started Sprint,
-    after its old claim ended. A fulfilled, dropped or already handed-off
-    reference never hands off again."""
-    return ref.state is CarryState.REFERENCED and target_started and old_claim_terminal
+@dataclass(frozen=True)
+class HandoffProof:
+    """What the handoff checks: the target window and the old claim."""
+
+    tenant_id: str
+    project_id: str
+    repo_id: str
+    target_window: int
+    target_started: bool
+    old_claim_work_id: str
+    old_claim_window: int
+    old_claim_terminal: bool
+
+
+def may_handoff(ref: CarryRef, proof: HandoffProof) -> bool:
+    """T11 may run only for a still-referenced item, into a newer started
+    window of the same tenant, project and repository, after the
+    reference's own old claim ended. The atomic claim and close transaction
+    stay with the store; this only refuses what must never happen."""
+    return (
+        ref.state is CarryState.REFERENCED
+        and (proof.tenant_id, proof.project_id, proof.repo_id)
+        == (ref.tenant_id, ref.project_id, ref.repo_id)
+        and proof.target_window > ref.origin_window
+        and proof.target_started
+        and (proof.old_claim_work_id, proof.old_claim_window) == (ref.work_id, ref.origin_window)
+        and proof.old_claim_terminal
+    )

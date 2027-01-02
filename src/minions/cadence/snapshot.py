@@ -1,64 +1,126 @@
 """The per-sprint KPI snapshot and its responses (sprint-cadence-followups D4b).
 
-At the terminal close one immutable snapshot holds the delivery floor, every
-leadership KPI defined for the project, carry-over counts and per-seat rows.
-An unreadable KPI is unknown, never zero or met. The next plan must carry a
-response for every KPI that missed its target or is unknown.
+At the terminal close one immutable snapshot holds the delivery floor as
+the existing floor result, every leadership KPI frozen at the window's
+start, carry-over counts (once per canonical work id) and per-seat rows
+with ownership pinned at the cutoff. KPI values come from bounded
+sprint-window readings: a caller never hands in a rolling percentage as a
+sprint fact. Each KPI row has exactly one state. A snapshot without cutoff
+evidence, or from a recovery close that could not reconstruct it, is
+unverified: nothing in it is met.
+
+The next plan answers every KPI that needs a response with a typed
+response bound to this exact window, snapshot and definition version.
+Per-seat rows record ownership and blockers; they never assign cause.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from enum import StrEnum
 from typing import Literal
 
-Good = Literal["up", "down"]
 ItemOutcome = Literal["finished", "carried", "dropped"]
+Ownership = Literal["seat", "shared", "stand_in", "system", "unassigned", "unknown"]
+
+
+class KpiState(StrEnum):
+    MET = "met"
+    MISSED = "missed"
+    NO_TARGET = "no_target"
+    INACTIVE = "inactive"
+    INSUFFICIENT_SAMPLES = "insufficient_samples"
+    UNKNOWN = "unknown"
+    UNVERIFIED = "unverified"
+
+
+NEEDS_RESPONSE = {
+    KpiState.MISSED,
+    KpiState.UNKNOWN,
+    KpiState.UNVERIFIED,
+    KpiState.INSUFFICIENT_SAMPLES,
+}
+EVIDENCE_OK = {KpiState.UNKNOWN, KpiState.UNVERIFIED, KpiState.INSUFFICIENT_SAMPLES}
 
 
 @dataclass(frozen=True)
-class FloorResult:
-    crew_ready: int
-    merged: int
-    waiting_on_owner: int
-    target: int
-    verdict: Literal["met", "below_floor", "waived", "unknown"]
+class KpiDefinition:
+    """A definition as frozen at the window's start."""
+
+    key: str
+    version: str
+    target: float | None
+    direction: str  # "up" | "down"
+    unit: str = ""
+    min_samples: int = 1
+    active: bool = True
+
+
+@dataclass(frozen=True)
+class KpiReading:
+    """A bounded sprint-window reading. ``value`` None = not read."""
+
+    key: str
+    value: float | None
+    samples: int
+    evidence: tuple[str, ...] = ()
+    source: str = "computed"  # computed | owner_reported
+    as_of: str = ""  # owner-reported values keep their as-of time
 
 
 @dataclass(frozen=True)
 class KpiRow:
     key: str
-    value: float | None  # None = unknown (not measured), never zero
+    definition_version: str
+    state: KpiState
+    value: float | None
     target: float | None
-    good: Good
+    direction: str
+    samples: int
+    evidence: tuple[str, ...]
+    source: str
+    as_of: str
 
-    @property
-    def met(self) -> bool | None:
-        """True/False against the target; None when unknown or no target."""
-        if self.value is None or self.target is None:
-            return None
-        return self.value >= self.target if self.good == "up" else self.value <= self.target
 
-    @property
-    def unknown(self) -> bool:
-        return self.value is None
+@dataclass(frozen=True)
+class FloorResult:
+    """The existing floor result, stored whole."""
+
+    basis: Literal["crew_ready", "merged"]
+    crew_ready: int
+    merged: int
+    waiting_on_owner: int
+    target: int
+    verdict: Literal["met", "below_floor", "waived", "unknown"]
+    waiver_reason: str = ""
+    ready_prs: tuple[str, ...] = ()
+    merged_prs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class SnapshotItem:
     work_id: str
-    seat: str | None
     outcome: ItemOutcome
+    ownership: Ownership
+    seat: str | None = None  # the seat id for seat/shared/stand_in
+    previous_seat: str | None = None
+    blockers: tuple[str, ...] = ()  # owner_hold | ci_failure | permission | ...
 
 
 @dataclass(frozen=True)
 class SeatRow:
     seat: str
+    ownership: Ownership
     owned: int
     finished: int
     carried: int
     dropped: int
+    blockers: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -66,7 +128,8 @@ class KpiSnapshot:
     tenant_id: str
     project_id: str
     window_index: int
-    cutoff_evidence: str  # id of the pinned evidence set
+    cutoff_evidence: str
+    verified: bool
     floor: FloorResult
     kpis: tuple[KpiRow, ...]
     planned: int
@@ -74,7 +137,68 @@ class KpiSnapshot:
     carried: int
     dropped: int
     seats: tuple[SeatRow, ...]
-    verified: bool = True  # False for a recovery close without cutoff evidence
+    unowned: tuple[tuple[str, int], ...] = field(default=())  # (ownership, count)
+    snapshot_id: str = ""
+
+
+def _finite(x: float | None) -> bool:
+    return x is not None and math.isfinite(x)
+
+
+def _row(d: KpiDefinition, r: KpiReading | None, verified: bool) -> KpiRow:
+    def mk(state: KpiState) -> KpiRow:
+        return KpiRow(
+            d.key,
+            d.version,
+            state,
+            r.value if r else None,
+            d.target,
+            d.direction,
+            r.samples if r else 0,
+            r.evidence if r else (),
+            r.source if r else "",
+            r.as_of if r else "",
+        )
+
+    if not d.active:
+        return mk(KpiState.INACTIVE)
+    if not verified:
+        return mk(KpiState.UNVERIFIED)
+    if d.direction not in ("up", "down") or d.min_samples < 1:
+        return mk(KpiState.UNKNOWN)
+    if d.target is not None and not _finite(d.target):
+        return mk(KpiState.UNKNOWN)
+    if r is None or r.samples < 0:
+        return mk(KpiState.UNKNOWN)
+    if r.source == "owner_reported" and not r.as_of.strip():
+        return mk(KpiState.UNKNOWN)
+    if r.samples < d.min_samples:
+        return mk(KpiState.INSUFFICIENT_SAMPLES)
+    if not _finite(r.value):
+        return mk(KpiState.UNKNOWN)
+    if d.target is None:
+        return mk(KpiState.NO_TARGET)
+    assert r.value is not None
+    met = r.value >= d.target if d.direction == "up" else r.value <= d.target
+    return mk(KpiState.MET if met else KpiState.MISSED)
+
+
+def _dedupe_items(items: Iterable[SnapshotItem]) -> list[SnapshotItem]:
+    by: dict[str, SnapshotItem] = {}
+    for it in items:
+        if not it.work_id.strip():
+            raise ValueError("a snapshot item needs its canonical work id")
+        prev = by.get(it.work_id)
+        if prev is None:
+            by[it.work_id] = it
+        elif prev != it:
+            raise ValueError(f"conflicting records for work {it.work_id}")
+    return [by[k] for k in sorted(by)]
+
+
+def _digest(s: KpiSnapshot) -> str:
+    blob = json.dumps(asdict(s), sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
 def build_snapshot(
@@ -84,72 +208,178 @@ def build_snapshot(
     window_index: int,
     cutoff_evidence: str,
     floor: FloorResult,
-    kpi_defs: Iterable[tuple[str, float | None, Good]],
-    kpi_values: Mapping[str, float | None],
+    definitions: Sequence[KpiDefinition],
+    readings: Mapping[str, KpiReading],
     items: Iterable[SnapshotItem],
-    verified: bool = True,
+    reconstructed: bool = True,
 ) -> KpiSnapshot:
-    rows = tuple(KpiRow(key, kpi_values.get(key), target, good) for key, target, good in kpi_defs)
-    its = list(items)
-    per: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    """``reconstructed`` is False for a recovery close whose cutoff evidence
+    could not be rebuilt; an empty ``cutoff_evidence`` is the same."""
+    if not tenant_id.strip() or not project_id.strip() or window_index < 0:
+        raise ValueError("a snapshot needs its tenant, project and window")
+    verified = reconstructed and bool(cutoff_evidence.strip())
+    by_key: dict[str, list[KpiDefinition]] = defaultdict(list)
+    for d in definitions:
+        by_key[d.key].append(d)
+    rows: list[KpiRow] = []
+    for key in sorted(by_key):
+        defs = set(by_key[key])
+        reading = readings.get(key)
+        if reading is not None and reading.key != key:
+            reading = None
+        if len(defs) > 1:
+            d0 = by_key[key][0]
+            rows.append(
+                KpiRow(key, "conflict", KpiState.UNKNOWN, None, None, d0.direction, 0, (), "", "")
+            )
+            continue
+        rows.append(_row(next(iter(defs)), reading, verified))
+    its = _dedupe_items(items)
+    per: dict[tuple[str, Ownership], dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    blockers: dict[tuple[str, Ownership], set[str]] = defaultdict(set)
+    unowned: dict[str, int] = defaultdict(int)
     for it in its:
-        seat = it.seat or "unassigned"
-        per[seat]["owned"] += 1
-        per[seat][it.outcome] += 1
+        if it.ownership in ("seat", "shared", "stand_in") and it.seat and it.seat.strip():
+            k = (it.seat, it.ownership)
+            per[k]["owned"] += 1
+            per[k][it.outcome] += 1
+            if it.outcome == "carried":
+                blockers[k].update(it.blockers)
+        else:
+            unowned[it.ownership if it.ownership in ("system", "unassigned") else "unknown"] += 1
     seats = tuple(
-        SeatRow(s, c["owned"], c["finished"], c["carried"], c["dropped"])
-        for s, c in sorted(per.items())
+        SeatRow(
+            s,
+            o,
+            c["owned"],
+            c["finished"],
+            c["carried"],
+            c["dropped"],
+            tuple(sorted(blockers[(s, o)])),
+        )
+        for (s, o), c in sorted(per.items())
     )
-    return KpiSnapshot(
+    floor_out = floor if verified else _unverified_floor(floor)
+    snap = KpiSnapshot(
         tenant_id=tenant_id,
         project_id=project_id,
         window_index=window_index,
         cutoff_evidence=cutoff_evidence,
-        floor=floor,
-        kpis=rows,
+        verified=verified,
+        floor=floor_out,
+        kpis=tuple(rows),
         planned=len(its),
         finished=sum(1 for i in its if i.outcome == "finished"),
         carried=sum(1 for i in its if i.outcome == "carried"),
         dropped=sum(1 for i in its if i.outcome == "dropped"),
         seats=seats,
-        verified=verified,
+        unowned=tuple(sorted(unowned.items())),
+    )
+    return replace(snap, snapshot_id=_digest(snap))
+
+
+def _unverified_floor(f: FloorResult) -> FloorResult:
+    return FloorResult(
+        f.basis,
+        f.crew_ready,
+        f.merged,
+        f.waiting_on_owner,
+        f.target,
+        "unknown",
+        f.waiver_reason,
+        f.ready_prs,
+        f.merged_prs,
     )
 
 
 def needs_response(s: KpiSnapshot) -> list[str]:
-    """KPI keys the next plan must answer: missed or unknown, plus the floor
-    when it is below or unknown."""
-    keys = [r.key for r in s.kpis if r.unknown or r.met is False]
+    """Keys the next plan must answer, the floor first when below or unknown."""
+    keys = [r.key for r in s.kpis if r.state in NEEDS_RESPONSE]
     if s.floor.verdict in ("below_floor", "unknown"):
         keys.insert(0, "delivery_floor")
     return keys
 
 
+class NoChangeReason(StrEnum):
+    TARGET_UNDER_REVIEW = "target_under_review"
+    OUTSIDE_CREW_CONTROL = "outside_crew_control"
+    ALREADY_ADDRESSED = "already_addressed_by_open_item"
+
+
 @dataclass(frozen=True)
 class KpiResponse:
-    key: str
-    change: str  # the item or process step, or "no change"
-    reason: str = ""
+    tenant_id: str
+    project_id: str
+    window_index: int
+    snapshot_id: str
+    key: str  # a KPI key or "delivery_floor"
+    definition_version: str  # "" for the floor
+    kind: Literal["change", "evidence", "no_change"]
+    target: str = ""  # "item:<work id>" or "step:<process step id>" for change/evidence
+    reason: NoChangeReason | None = None
 
-    @property
-    def valid(self) -> bool:
-        if not self.change.strip():
-            return False
-        return self.change.strip().lower() != "no change" or bool(self.reason.strip())
+
+def _valid(resp: KpiResponse, s: KpiSnapshot, row: KpiRow | None) -> bool:
+    if (resp.tenant_id, resp.project_id, resp.window_index, resp.snapshot_id) != (
+        s.tenant_id,
+        s.project_id,
+        s.window_index,
+        s.snapshot_id,
+    ):
+        return False
+    if row is not None and resp.definition_version != row.definition_version:
+        return False
+    typed = resp.target.startswith(("item:", "step:")) and bool(
+        resp.target.split(":", 1)[1].strip()
+    )
+    if resp.kind == "change":
+        return typed
+    if resp.kind == "evidence":
+        allowed = row is not None and row.state in EVIDENCE_OK
+        allowed = allowed or (row is None and s.floor.verdict == "unknown")
+        return allowed and (typed or resp.reason is not None)
+    return resp.reason is not None
 
 
 def missing_responses(s: KpiSnapshot, responses: Iterable[KpiResponse]) -> list[str]:
-    """Keys still without a valid response; a plan with any is not offered."""
-    answered = {r.key for r in responses if r.valid}
+    """Keys still without a valid response bound to this snapshot; a plan
+    with any is not offered."""
+    rows = {r.key: r for r in s.kpis}
+    answered = {r.key for r in responses if _valid(r, s, rows.get(r.key))}
     return [k for k in needs_response(s) if k not in answered]
 
 
-def repeat_carriers(history: Iterable[KpiSnapshot], seat_threshold: int = 2) -> list[str]:
-    """Seats whose items carried in ``seat_threshold`` or more of the given
-    snapshots; the next plan's response must name them."""
-    counts: dict[str, int] = defaultdict(int)
+@dataclass(frozen=True)
+class RepeatCarry:
+    seat: str
+    windows: tuple[int, ...]
+    blockers: tuple[str, ...]
+    owner_held: bool  # every carry was blocked on the owner
+
+
+def repeat_carriers(
+    tenant_id: str, project_id: str, history: Iterable[KpiSnapshot], threshold: int = 2
+) -> list[RepeatCarry]:
+    """Seats (never the unassigned or unknown buckets) whose items carried
+    in ``threshold`` or more distinct verified windows of this project.
+    Owner-held carries are flagged as such; this names, never blames."""
+    wins: dict[str, set[int]] = defaultdict(set)
+    blk: dict[str, set[str]] = defaultdict(set)
+    held: dict[str, list[bool]] = defaultdict(list)
+    seen: set[int] = set()
     for snap in history:
+        if (snap.tenant_id, snap.project_id) != (tenant_id, project_id) or not snap.verified:
+            continue
+        if snap.window_index in seen:
+            continue
+        seen.add(snap.window_index)
         for row in snap.seats:
-            if row.carried:
-                counts[row.seat] += 1
-    return sorted(s for s, n in counts.items() if n >= seat_threshold)
+            if row.carried and row.ownership == "seat":
+                wins[row.seat].add(snap.window_index)
+                blk[row.seat].update(row.blockers)
+                held[row.seat].append(row.blockers == ("owner_hold",))
+    return [
+        RepeatCarry(s, tuple(sorted(w)), tuple(sorted(blk[s])), all(held[s]))
+        for s, w in sorted(wins.items())
+        if len(w) >= threshold
+    ]
