@@ -200,12 +200,23 @@ compared, never the subset.
 vector (count id → value) actually computed, computed the way A1's
 aggregate digest is computed for spend (canonical encoding, sorted
 identities, versioned). It names the answer; it is never an input to
-comparability. Two readings with equivalent source identity and
-different output digests or different values are a serving defect by
-construction — that is the detection r1's single digest could not
-make. Two readings with non-equivalent source identity are not yet a
-contradiction — they are two states, and any claim about them follows
-the evidence protocol (D6).
+comparability. Comparison is **per count, over the counts the two
+readings share** — never over whole vectors of different shape. Two
+readings with equivalent source identity disagree only where a count
+id present in **both** carries a different value or a different
+membership digest (D3, canonical evidence below): that disagreement
+is a serving defect by construction — that is the detection r1's
+single digest could not make. The whole-vector output digest is
+comparable only when the two readings carry the **exact same count
+set and the exact same scope**; different subsets over the same
+source necessarily mint different whole-vector digests, and that
+difference is not a disagreement. Disjoint subsets share nothing and
+so cannot disagree. Concretely: a headline vector {open: 6,
+waiting: 2} and a list vector {open: 6} from the same source
+**agree** on open; had the list's open read 21, the common count
+would be diverged. Two readings with non-equivalent source identity
+are not yet a contradiction — they are two states, and any claim
+about them follows the evidence protocol (D6).
 
 **Canonical evidence** — an identity and a digest still only
 *re-assert* the number. The canonical read therefore retains, per
@@ -260,6 +271,13 @@ serialized counts and provenance as they will be served, per count id:
   is never "repaired" into a numeric substitute on a guess: the
   substitution above is permitted only when verification *succeeded*
   and located the disagreement in a value the canonical read supplies.
+  A substitution is not complete when the value is edited in memory:
+  the corrected payload SHALL be **re-serialized and re-verified over
+  its exact final bytes** before it is served, and if that
+  re-verification fails or cannot be performed, the affected count is
+  served as unavailable under the mismatch branch instead — the
+  substituted value is never served on the strength of the
+  pre-substitution verification.
 - **canonical read fails** — serve that count as unavailable. Never a
   retained stale value presented as current, never an invented zero.
   Unrelated counts in the same response keep working.
@@ -349,20 +367,44 @@ only when four artifacts are captured together and bound to each other:
    snapshot or watermark, `source_at`, window, registry version — D3),
    and the registry version of each disputed count's definition.
 
-The binding is mechanical, not narrative: the raw capture and the
-receipt describe the same response only when the capture's body hash
-equals the receipt's bound body hash, and the rendered surface
-correlates only when its displayed provenance matches that receipt.
-Evidence that cannot be bound this way — a screenshot with no
-matching receipt, a receipt for different bytes — reports
+The binding is mechanical, not narrative — and it is **two
+bindings, not one**, which r2 conflated:
+
+- **Byte equality.** The raw capture and the receipt describe the
+  same *bytes* only when the capture's body hash equals the receipt's
+  bound body hash. Equal hashes prove the capture is the body the
+  receipt recorded; nothing more is claimed from equality.
+- **Same-response correlation.** A capture and a receipt describe
+  the same *response* when the capture is independently correlated
+  to that receipt's request — by request id, exact deployment, path
+  and capture boundary, each established independently of the body
+  itself. Correlation does **not** require the hashes to match, and
+  this is A1's proven-divergence case, which a hash-equality-only
+  rule would erase: a trusted receipt for request R, at an exact
+  deployment, path and capture boundary, records the canonical body
+  hash H6; a capture of that exact response, independently correlated
+  by R, path and boundary, carries hash H21. The differing hash is
+  not a reason to discard the capture — it **is** the evidence that
+  the bytes diverged downstream of, or at, the serving step the
+  receipt identifies. What correlation never does on its own is name
+  a culprit beyond that step.
+
+The rendered surface correlates only when its displayed provenance
+matches that receipt. Evidence that can be bound **neither** way — a
+screenshot with no matching receipt, a capture whose request or
+boundary authenticity is not independently established — reports
 **unverifiable**; it is never promoted to a culprit.
 
 Comparisons report in A1's vocabulary: **match** (the rendered and
 served counts equal the canonical read of the identified snapshot),
-**diverged** (the artifacts are bound and complete, and a value
-differs — this shows divergence at an identified serving step, not yet
-a culprit), or **unverifiable** (any artifact missing, snapshots not
-comparable, or retention lapsed). A missing receipt is never proof a
+**diverged** (the artifacts are bound and complete and a value
+differs — including the correlated-capture case above, where the
+body hash itself is the differing value; this shows divergence at an
+identified serving step, not yet a culprit), or **unverifiable** (any
+artifact missing, correlation not independently established,
+snapshots not comparable, or retention lapsed). A missing or
+ambiguous receipt leaves the claim unverifiable — there is no
+receipt to correlate to — and a missing receipt is never proof a
 response was not ours. And the rule Dot set for this change: **no
 layer is blamed — not the read model, not a surface, not a sync, not
 an outside assembler — until the four artifacts isolate it.** A claim
@@ -532,7 +574,9 @@ surface working. (Step labels are the task numbers in `tasks.md`.)
   acceptance before any cure is claimed: on identical evidence, a
   canonical 6 against a served 21, and zero independently verified
   merges against a claimed 2 — each with the rendered card or list and
-  the raw receipt bound by body hash (D6), reporting diverged, with no
+  the raw receipt bound to the capture (D6) — by body hash where the
+  bytes are claimed equal, or by independently established request
+  correlation where they differ — reporting diverged, with no
   layer named beyond what the artifacts isolate.
 
 Each step follows the usual triangle (build, red team, gate), and no

@@ -77,9 +77,11 @@ figures, generalized to every published count.
   actually computed, beside the request id, the deployment and the
   commit. The source identity names the evidence read; the digest names
   the answer computed from it. Two surfaces can then be compared
-  mechanically: readings taken from equivalent input evidence whose
-  digests or values differ are a defect by construction, not two
-  states — and the canonical read retains the evidence behind the
+  mechanically, per count over the counts they share: readings taken
+  from equivalent input evidence that differ on a shared count's
+  value or membership are a defect by construction, not two states
+  (whole-vector digests compare only over identical count sets and
+  scopes; differing subsets are not a disagreement) — and the canonical read retains the evidence behind the
   number (the stable identities of the items counted, and a membership
   digest) so the count can be independently reconstructed, not merely
   re-asserted.
@@ -90,6 +92,8 @@ figures, generalized to every published count.
   helper's return value: serializer, cache, proxy or body drift
   downstream of the helper is exactly the failure A1 exists for. On a
   verified local disagreement the canonical value is substituted, the
+  corrected payload is re-serialized and re-verified over its exact
+  final bytes before serving, the
   disagreement is recorded in a fence log line, and the response is
   marked degraded. If the final payload cannot be verified — mismatch
   or unreadable verification — the affected count is served as
@@ -101,9 +105,14 @@ figures, generalized to every published count.
   invented a count is settled only by four bound artifacts — the raw
   response, the rendered surface as displayed, the correlated serve
   receipt, and the same-snapshot canonical identifiers (tenant, repo or
-  scope, time). The receipt binds the exact final body hash, so the
-  raw capture and the receipt can be shown to describe the same bytes;
-  evidence that cannot be so bound is unverifiable, not a culprit.
+  scope, time). The receipt binds the exact final body hash: equal
+  hashes show the capture and the receipt describe the same bytes,
+  while a capture independently correlated to the receipt's exact
+  request — by request id, deployment, path and capture boundary —
+  whose hash differs is itself the evidence of a proven divergence,
+  not grounds to discard it; evidence that can be bound neither way,
+  or whose correlation is not independently established, is
+  unverifiable, not a culprit.
   Until the four isolate a layer, no layer is blamed. This is Dot's
   acceptance rule for C2, and A1's capture discipline applied to
   counts.
