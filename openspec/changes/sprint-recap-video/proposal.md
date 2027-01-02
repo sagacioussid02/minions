@@ -18,9 +18,10 @@ React components, with no new data and no model calls.
    close receipts and fulfillments (merged PRs), the KPI snapshot
    `sprint-cadence-followups` writes at close (today's `project_kpis` and
    `kpi_values` until that exists), carry-over references and the per-seat
-   view (when built), the `knowledge_retros` row, and the next sprint's goal
-   from `intent.sprint_goals`. Nothing is invented: a field with no source
-   is absent, and its scene is skipped.
+   view (when built), the written retro, and the next sprint's current
+   approved revision. The record is pinned by hash and never mutated, and
+   each section is verified, verified empty, or unavailable with a reason,
+   so a video never implies success from missing data (design D1).
 2. **A sprint recap video, played in HQ.** A Remotion composition
    (`SprintRecap`, 45 to 60 seconds, 1920x1080 at 30 fps) renders the record
    as seven scenes: title, shipped, scoreboard, carried over, crew, lessons,
@@ -42,12 +43,17 @@ React components, with no new data and no model calls.
 ## Owner decisions (all default to deny)
 
 1. **Render automatically at sprint close?** Default: no; renders happen only
-   when someone presses Export MP4.
-2. **Public share links?** Default: no; a link always goes through HQ's
-   tenant check. A public link would be a separate, explicit owner action
-   per video.
+   when someone presses Export MP4, and only with cloud-render consent.
+2. **Share links?** Default: none. Sharing is a separate owner action per
+   pinned record: a preview of exactly what is shared, then a scoped,
+   expiring, revocable token (design D2).
 3. **Retention of exported files.** Default: delete after 90 days, or when
-   the project is removed.
+   the project is removed. Longer needs an explicit opt-in (design D5).
+4. **License basis.** The feature stays off until the owner records
+   free-license eligibility or adds a Company License key (design D6).
+
+Each stage is approved separately (design D9). This change is optional and
+is not a beta or delivery blocker.
 
 ## License
 
@@ -55,7 +61,8 @@ Remotion's free license covers individuals and companies of up to 3 people,
 including automated renders in the cloud and customers rendering from our
 templates. Past 3 people Minions needs a Company License: Remotion for
 Automators, $0.01 per render in blocks of 1,000 with a $100 monthly minimum,
-which also covers embedding the Player. Headcount includes contractors who
+which also covers embedding the Player. The feature fails closed until the
+owner records the license basis. Headcount includes contractors who
 help operate Remotion on the project. See design D6.
 
 ## What stays
