@@ -31,7 +31,11 @@ deliverable is missing:
   colliding with this phase's name, unless the close step advances
   the counter past 0 (item 5). The counter is keyed by project name
   only, not tenant; that is pre-existing and explicitly out of this
-  change's scope.
+  change's scope. Because the close step now *writes* to that
+  name-keyed row, this change does gate on the keying without fixing
+  it: enrollment refuses a project name shared with another tenant's
+  project, and the close advance runs only where the row is provably
+  this project's alone (item 5).
 - There is no discovery package: no single artifact a owner can read that
   says what was verified, how, and what is still unknown. The charter,
   the baseline, the #753 intelligence facts and the onboarding dossier each
@@ -116,7 +120,17 @@ deliverable is missing:
   is number 0, unchanged), so without the advance an enrolled
   project's first regular sprint would be minted "Sprint 0" and
   collide with this phase's name — with it, the first regular sprint
-  is Sprint 1, and a retried close never advances twice.
+  is Sprint 1, and a retried close never advances twice. Two guards
+  keep that write from ever touching another tenant's numbering.
+  Enrollment refuses — visibly, on the enrollment surface, naming
+  the shared-counter reason — a project whose name is shared with
+  another tenant's project, until the counter is tenant-keyed in
+  its own issue; and the close step advances the counter only
+  where it can prove the name-keyed row is this project's alone —
+  ambiguous or unreadable ownership blocks the close and the
+  trigger with the reason recorded, mutates no counter, and leaves
+  every legacy project exactly as it was. A separate scoped-counter
+  fix can remove both guards later.
 6. **Pause and resume are the same operation.** Pausing drives the
   operation to the real stopped state `reopen()` accepts — merely not
   running is not paused — and a paused Sprint 0 resumes its existing
@@ -153,9 +167,10 @@ deliverable is missing:
 - #753's knowledge refresh internals and the #817 source inventory: this
   change consumes their facts as evidence; it does not change them.
 - #724's gate mechanics (`authorize`, `gate`, transitions): kept,
-  except the four bounded adaptations design.md names (correction by
+  except the five bounded adaptations design.md names (correction by
   revision, Alpha resumption by typed transition, `sprint_zero_draft`
-  disabled, enrollment/close durability). Where #724's framing and
+  disabled, enrollment/close durability, acceptance/finish
+  compare-and-swap). Where #724's framing and
   this one differ, this change governs the Sprint 0 contract and #724
   governs the mechanics it already shipped.
 - No new scheduler, no second database. The package is assembled from
@@ -166,8 +181,12 @@ deliverable is missing:
   authorized demonstration uses only consent a project already carries.
 - The sprint counter's name-only keying (project name, no tenant) is
   pre-existing and is not fixed, re-keyed or widened by this change;
-  it belongs in its own issue. This change only advances an enrolled
-  project's counter past 0 at close, within that existing keying.
+  it belongs in its own issue. Within that existing keying, this
+  change advances an enrolled project's counter past 0 at close only
+  under the item 5 guards — enrollment refuses a name shared with
+  another tenant's project, and the advance is preconditioned on the
+  row being provably this project's alone — so the advance never
+  writes another tenant's counter.
 
 ## Open questions for the owner
 

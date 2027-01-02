@@ -12,9 +12,12 @@ full set the shipped gate defines (`CADENCE` in
 `war_room_replan` and `decision_filing` — eight actions, not a subset.
 The execution actions `execute_approved` and `merge_mutation` are not
 cadence actions, but the gate holds them alongside the cadence set
-until `done` and they SHALL be held the same way. Safety actions and
-merge observation are not cadence actions and SHALL continue throughout
-Sprint 0. A legacy project SHALL be unaffected and SHALL run exactly
+until `done` and they SHALL be held the same way. `remediation` is
+not a cadence action either: the gate holds it outright in Beta and
+admits it in Alpha only bound to a valid Alpha order receipt, and it
+SHALL be held the same way — it does not run freely in either phase.
+Safety actions and merge observation are not cadence actions and SHALL
+continue throughout Sprint 0. A legacy project SHALL be unaffected and SHALL run exactly
 as before this change.
 
 #### Scenario: An enrolled project before Sprint 0 completes
@@ -377,7 +380,15 @@ unaffected — its first sprint remains number 0, as today. The counter
 is keyed by project name only, not by tenant, in both shipped stores;
 that keying is pre-existing, is NOT changed by this change, and SHALL
 NOT be read as something this spec fixes or relies on being
-tenant-scoped.
+tenant-scoped. Because the advance writes to that shared row, it
+SHALL be preconditioned on exclusive ownership: enrollment refuses
+a name shared with another tenant's project (see the enrollment
+requirement above), and the close step SHALL advance the counter
+only where it can prove the name-keyed row is this project's alone.
+Where that ownership is ambiguous or unreadable, the close and its
+Sprint 1 trigger SHALL block with the reason recorded, no counter
+SHALL be mutated, and every legacy project SHALL be left unchanged.
+A separate scoped-counter fix MAY remove this precondition later.
 
 #### Scenario: An enrolled project's first regular sprint
 - **WHEN** an enrolled project with no prior regular sprint closes
@@ -396,6 +407,15 @@ tenant-scoped.
 - **WHEN** a legacy project that has never been enrolled plans its
   first regular sprint
 - **THEN** the sprint is number 0, exactly as before this change
+
+#### Scenario: The close cannot prove the counter row is this project's alone
+- **WHEN** an enrolled project reaches its close step but the
+  name-keyed counter row cannot be proven to be this project's
+  alone — a same-name project has appeared on another tenant, or
+  the row's ownership cannot be read
+- **THEN** the close and the Sprint 1 trigger block with the reason
+  recorded, no counter is mutated, and every legacy project —
+  including the other tenant's same-name project — is unchanged
 
 ### Requirement: Pause and resume change nothing else
 Pausing a Sprint 0 operation SHALL drive it to the stopped state the
@@ -469,7 +489,16 @@ the owner's recorded act, per tenant. When the owner does enroll a
 project, the enrollment act SHALL write the mode, open the
 `StartupRecord` and enqueue the Beta operation in one idempotent act:
 a retry SHALL return the existing record and SHALL NOT enqueue Beta
-twice.
+twice. While the sprint counter remains keyed by project name only
+(see the numbering requirement below), enrollment SHALL refuse a
+project whose name is shared with another tenant's project: the
+refusal SHALL be visible on the enrollment surface (the HQ console
+path where the owner performs the enrollment act), SHALL name the
+shared-name reason and the name-keyed counter behind it, and SHALL
+be recorded like the enrollment act itself. The refusal stands
+until the counter is tenant-keyed in its own separate issue; it
+keeps the name-keyed counter row provably this project's alone
+whenever a close later advances it.
 
 #### Scenario: The spec merges and code ships
 - **WHEN** every implementation task has merged
@@ -481,6 +510,14 @@ twice.
   acknowledging, and the act is retried
 - **THEN** the same record is returned and exactly one Beta operation
   is enqueued
+
+#### Scenario: A project name shared with another tenant is refused
+- **WHEN** tenant B has a legacy project with the same name as a
+  project tenant A tries to enroll, and the sprint counter is still
+  keyed by project name only
+- **THEN** tenant A's enrollment of that name is refused visibly,
+  with the shared-counter reason named, and tenant B's counter and
+  first sprint number are unchanged
 
 ### Requirement: Enrollment off is not a rollback
 Turning enrollment off SHALL stop new enrollments only. A project

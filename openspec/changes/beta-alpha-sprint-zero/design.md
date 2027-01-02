@@ -8,8 +8,8 @@ Read against main `0f99e40b`.
 |---|---|---|
 | `src/minions/startup/identity.py` — `ProjectRef`, `startup_mode` (`legacy`/`beta`), generation | Exists. Enrollment OFF unless `MINIONS_BETA_ENROLLMENT=on`; nothing sets `startup_mode=beta` | Enrollment wiring is task 1, activation stays [OWNER] |
 | `src/minions/startup/model.py` — `StartupRecord` (phase `beta`/`alpha`/`done`), `StartupOperation` (claim, lease, one committed outcome) | Exists (migrations 0063/0064) | The record **is** the Sprint 0 record; no new record type |
-| `src/minions/startup/authorize.py` + `gate.py` — action-aware Allow/Hold/Legacy, cadence holds, `alpha_*` actions, `AlphaDisposition` | Exists. `CADENCE` holds **eight** actions: `weekly_planning`, `scrum`, `goal_meeting`, `direction`, `initiative`, `judgment_dispatch`, `war_room_replan`, `decision_filing`; the execution actions `execute_approved` / `merge_mutation` are held alongside them in Beta/Alpha | Kept. The no-sprint-before-done rule is stated against the full cadence set plus those execution actions |
-| `src/minions/sprints/store.py` + `store_postgres.py` — the per-project sprint counter `weekly_planning` bumps (`counter.bump(manifest.name)`) | Exists: the first `bump()` for a project returns **0**, so every legacy project's first sprint is number 0. Keyed by project name only, not tenant, in both stores | The close step advances an enrolled project's counter past 0 exactly once (see "Exit into Sprint 1"); legacy numbering untouched. The name-only keying is pre-existing, is **not** re-keyed here, and belongs in its own issue |
+| `src/minions/startup/authorize.py` + `gate.py` — action-aware Allow/Hold/Legacy, cadence holds, `alpha_*` actions, `AlphaDisposition` | Exists. `CADENCE` holds **eight** actions: `weekly_planning`, `scrum`, `goal_meeting`, `direction`, `initiative`, `judgment_dispatch`, `war_room_replan`, `decision_filing`; the execution actions `execute_approved` / `merge_mutation` are held alongside them in Beta/Alpha, and `remediation` is held in Beta ("remediation waits until the startup phases finish") and admitted in Alpha only bound to a valid Alpha order receipt | Kept. The no-sprint-before-done rule is stated against the full cadence set plus those execution actions, `remediation` included |
+| `src/minions/sprints/store.py` + `store_postgres.py` — the per-project sprint counter `weekly_planning` bumps (`counter.bump(manifest.name)`) | Exists: the first `bump()` for a project returns **0**, so every legacy project's first sprint is number 0. Keyed by project name only, not tenant, in both stores | The close step advances an enrolled project's counter past 0 exactly once (see "Exit into Sprint 1"); legacy numbering untouched. Because that advance writes to the shared row, enrollment refuses a name shared with another tenant's project and the advance is preconditioned on the row being provably this project's alone. The name-only keying is pre-existing, is **not** re-keyed here, and belongs in its own issue |
 | `src/minions/startup/transitions.py` — Beta outcome table, reopen triggers | Exists | Kept; the outcome table is not extended |
 | `src/minions/startup/store.py` — `FINAL_OUTCOMES`, `reopen()` | Exists: `verified`/`partial` commit once; `reopen()` refuses a committed or non-stopped record | Kept; correction and resumption route around it via new revisions and typed transitions (see "Lifecycle mechanics adaptation") |
 | `src/minions/startup/handoff.py` + stores — Beta→Alpha handoff with receipts | Exists | Kept; Alpha consumes it. The handoff close stays a handoff close only — it does not close the `StartupRecord` or fire the planning trigger |
@@ -48,7 +48,11 @@ full `CADENCE` set in `authorize.py`: `weekly_planning`, `scrum`,
 `goal_meeting`, `direction`, `initiative`, `judgment_dispatch`,
 `war_room_replan` and `decision_filing` — until the record is `done`.
 The execution actions `execute_approved` and `merge_mutation` are
-held alongside the cadence set over the same span. Legacy projects
+held alongside the cadence set over the same span, and so is
+`remediation`: the gate holds it outright in Beta ("remediation
+waits until the startup phases finish") and admits it in Alpha
+only bound to a valid Alpha order receipt — it is not a cadence
+action, and it does not run freely in either phase. Legacy projects
 get `Legacy` from the gate and run exactly as before — Sprint 0 is
 opt-in by enrollment, never ambient. Safety actions and merge
 observation are not cadence actions: they continue for an enrolled
@@ -57,7 +61,7 @@ project throughout Sprint 0.
 ## Lifecycle mechanics adaptation
 
 The shipped #724 mechanics are commit-once, and this model does not
-pretend otherwise. Four bounded adaptations make the lifecycle above
+pretend otherwise. Five bounded adaptations make the lifecycle above
 executable on top of them; everything else in `startup/` is unchanged.
 
 - **A committed Beta is corrected by revision, never rewritten.**
@@ -85,7 +89,15 @@ executable on top of them; everything else in `startup/` is unchanged.
 - **Enrollment and close are each one durable step.** Enrollment
   (task 1) writes the mode, opens the record and enqueues the Beta
   operation in one idempotent act: a retry after a crash returns the
-  existing record and enqueues nothing twice. Close (task 8) writes
+  existing record and enqueues nothing twice. The act is gated on
+  the sprint counter's name-only keying (see "Exit into Sprint 1"):
+  enrollment refuses — visibly, on the enrollment surface, naming
+  the shared-counter reason — a project whose name is shared with
+  another tenant's project, until the counter is tenant-keyed in
+  its own issue, and the close step's counter advance is
+  preconditioned on proving the name-keyed row is this project's
+  alone, blocking with the reason recorded and mutating no counter
+  where that proof is unavailable. Close (task 8) writes
   `done` and the Sprint 1 planning trigger as one retryable outbox
   row keyed uniquely by (tenant_id, project_id, generation, phase)
   — the record's full identity, since two projects on one tenant can
@@ -361,7 +373,28 @@ project name only (`data[project]`, `WHERE project = %s`), not by
 tenant, in both stores today. That is pre-existing, it is not
 Sprint 0's defect to fix, and this change does not re-key it, does
 not widen to fix it, and does not claim tenant keying for it
-anywhere; it belongs in its own issue.
+anywhere; it belongs in its own issue. But the advance above is a
+*new write* to that shared row, so this change gates on the keying
+in two places rather than pretend the row is scoped. First,
+**enrollment refuses a shared name**: while the counter is
+name-keyed, enrolling a project whose name is shared with another
+tenant's project is refused — visibly, on the enrollment surface
+(the HQ console path where the owner performs the enrollment act),
+naming the shared-name reason and the name-keyed counter behind
+it, and recorded like the enrollment act itself would be — until
+the counter is tenant-keyed in its own issue. A name that passes
+that refusal is then provably this project's alone in the counter
+whenever the close advances it. Second, as a backstop at the
+moment of the write, **the advance is preconditioned on exclusive
+ownership**: the close step advances the counter only where it can
+prove the name-keyed row is this project's alone; where ownership
+is ambiguous — a same-name project has appeared on another tenant
+since enrollment — or unreadable, the close and its Sprint 1
+trigger block with the reason recorded, no counter is mutated, and
+every legacy project, the other tenant's included, is left exactly
+as it was. A separate scoped-counter fix can remove both guards
+later; until then, "legacy unaffected" holds by refusal and by
+precondition, not by assumption.
 
 ## Pause and resume
 
@@ -482,3 +515,11 @@ On the test tenant, with enrollment on for two fixture projects only:
     trigger, retried, still advances the counter past 0 exactly once
     and triggers exactly one Sprint 1; the legacy fixture's first
     sprint is number 0, unchanged.
+13. Shared counter name, two tenants: tenant B has a legacy project
+    whose name tenant A also uses. A's enrollment of that name is
+    refused visibly, with the shared-counter reason, and B's counter
+    and first sprint number are unchanged. In a crash/retry variant
+    where a same-name project appears on another tenant after
+    enrollment, the close blocks with the reason recorded and
+    mutates no counter; on a unique, legacy-free identity the close
+    proceeds and the first regular sprint is still Sprint 1.

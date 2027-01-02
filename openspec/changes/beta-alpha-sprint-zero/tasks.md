@@ -16,7 +16,13 @@ they are except where a task says otherwise.
   writes the project's mode, opens its `StartupRecord` and enqueues
   the Beta operation together, with the act recorded (who, when,
   which tenant/project); a retry after a crash returns the existing
-  record and enqueues nothing twice. No caller in this task;
+  record and enqueues nothing twice. While the sprint counter is
+  keyed by project name only (task 8), the act also refuses —
+  visibly on the enrollment surface in the HQ console, naming the
+  shared-name reason and the name-keyed counter behind it, and
+  recorded like the act itself — a project whose name is shared
+  with another tenant's project, until the counter is tenant-keyed
+  in its own issue. No caller in this task;
   activation is task 11. Medium risk: a wrongly enrolled project
   stops planning, so the write is fail-closed. Reversal is **not**
   the same act: unenrollment is a separate, drained, [OWNER] act
@@ -144,7 +150,15 @@ they are except where a task says otherwise.
   project's first sprint stays 0). The counter is keyed by project
   name only in both stores — pre-existing; this task does **not**
   re-key it (its own issue), and no text or test here may imply
-  tenant keying for it. An unrelated owner hold does not stop the
+  tenant keying for it. Because the advance writes to that shared
+  row, it is preconditioned on exclusive ownership: enrollment
+  refuses a name shared with another tenant's project (task 1), and
+  this task advances the counter only where the name-keyed row is
+  provably this project's alone — where ownership is ambiguous or
+  unreadable, the close and the trigger block with the reason
+  recorded, no counter is mutated, and every legacy project is left
+  unchanged. A separate scoped-counter fix may remove the
+  precondition later. An unrelated owner hold does not stop the
   trigger and still gates its own item. Medium risk: touches the
   boundary between the startup gate and planning.
 - [ ] **9. Pause/resume surface.** Show Sprint 0 state (phase,
@@ -215,7 +229,13 @@ other's; an enrolled project with no prior regular sprint mints its
 first regular sprint as Sprint 1, never Sprint 0, and a close step
 retried after a crash between the counter advance and the trigger
 advances the counter past 0 exactly once, not twice, while a legacy
-project's first sprint stays number 0; an acceptance transition naming a superseded package
+project's first sprint stays number 0; enrolling a project name
+shared with another tenant's project is refused visibly with the
+shared-counter reason, and that tenant's counter and first sprint
+number are unchanged; a close whose counter row cannot be proven
+to be the project's alone blocks with the reason recorded and
+mutates no counter, across a crash and retry, while a close on a
+unique, legacy-free identity still mints Sprint 1; an acceptance transition naming a superseded package
 revision is refused and the superseded revision still reads; a
 project with merge authority but no scope approval opens no PR and
 the authorized class reads unavailable for opening; a test-only or
