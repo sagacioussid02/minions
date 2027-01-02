@@ -142,6 +142,7 @@ def test_f2_main_failure_shared_by_two_prs() -> None:
             ("f.py",),
             (replace(head, sha=f"s{n}", run_id=f"r{n}"),),
             order_id=f"o{n}",
+            checks_read=ReadOutcome.COMPLETE,
         )
         for n in (62, 64)
     )
@@ -164,6 +165,7 @@ def test_f2_stale_or_different_workflow_asserts_no_main() -> None:
             True,
             (f"f{n}.py",),
             (CheckFact(f"s{n}", "ci.yml", "Node tests", "failure", fid, run_id=f"r{n}"),),
+            checks_read=ReadOutcome.COMPLETE,
         )
         for n in (1, 2)
     )
