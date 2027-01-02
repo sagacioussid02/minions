@@ -178,7 +178,7 @@ def test_f3_no_ci_is_not_passing_and_stalls() -> None:
         due_items=("order-1",),
         last_crew_merge_at=NOW - timedelta(days=5),
     )
-    assert "not known to pass" in render_picture(p)
+    assert "not known to pass" in render_picture(p, now=NOW)
     concerns = _concerns(p)
     assert [c.observations[0].label for c in concerns] == ["crew_failure"]
 
@@ -205,11 +205,11 @@ def test_f6_new_tenant_without_a_pr_and_nothing_due_is_not_a_failure() -> None:
     assert _concerns(p) == []
 
 
-def test_f6_new_tenant_with_a_due_deliverable_after_grace() -> None:
+def test_f6_due_deliverable_is_a_miss_however_new_the_project() -> None:
     due = {"approved_deliverable_due": True, "due_items": ("order-1",), "last_crew_merge_at": None}
-    assert _concerns(_picture(onboarded_at=NOW - timedelta(hours=10), **due)) == []
-    late = _concerns(_picture(onboarded_at=NOW - timedelta(days=3), **due))
-    assert [c.observations[0].label for c in late] == ["crew_failure"]
+    for age in (timedelta(hours=10), timedelta(days=3)):
+        got = _concerns(_picture(onboarded_at=NOW - age, **due))
+        assert [c.observations[0].label for c in got] == ["crew_failure"]
 
 
 def test_f7_escalation_without_diagnosis_in_stage_1() -> None:
@@ -316,5 +316,5 @@ def test_no_cross_scope_effect() -> None:
 
 
 def test_render_never_claims_unread_health() -> None:
-    text = render_picture(_picture(prs_read=ReadOutcome.TRUNCATED))
+    text = render_picture(_picture(prs_read=ReadOutcome.TRUNCATED), now=NOW)
     assert "not a count of zero" in text

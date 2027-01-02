@@ -24,8 +24,20 @@ class ConcernKey:
 
 @dataclass(frozen=True)
 class Concern:
+    """Every observation is in the key's exact tenant, project and
+    repository; a foreign observation is refused, not carried along."""
+
     key: ConcernKey
     observations: tuple[Observation, ...]
+
+    def __post_init__(self) -> None:
+        for o in self.observations:
+            if (o.tenant_id, o.project_id, o.repo_id) != (
+                self.key.tenant_id,
+                self.key.project_id,
+                self.key.repo_id,
+            ):
+                raise ValueError("observation outside its concern's scope")
 
     @property
     def detectors(self) -> tuple[str, ...]:
@@ -40,13 +52,23 @@ def _key(o: Observation) -> ConcernKey:
     return ConcernKey(o.tenant_id, o.project_id, o.repo_id, o.cause_key)
 
 
+class ConflictingObservationError(ValueError):
+    """Two observations share a receipt key but disagree on their payload."""
+
+
 def _dedupe(observations: list[Observation]) -> list[Observation]:
-    """An exact replay of an observation (same detector, scope, cause and
-    evidence) is one observation."""
+    """A replay of an observation (same receipt key, in any evidence order)
+    is one observation; the same receipt key with a different payload is a
+    conflict and is refused, never resolved by arrival order."""
     seen: dict[tuple[object, ...], Observation] = {}
     for o in observations:
-        k = (o.detector, o.tenant_id, o.project_id, o.repo_id, o.cause_key, o.evidence)
-        seen.setdefault(k, o)
+        prev = seen.get(o.receipt_key)
+        if prev is None:
+            seen[o.receipt_key] = o
+        elif (prev.items, prev.label, prev.reason) != (o.items, o.label, o.reason):
+            raise ConflictingObservationError(
+                f"conflicting payloads for {o.detector}:{o.cause_key}"
+            )
     return list(seen.values())
 
 
@@ -84,8 +106,8 @@ def coalesce(observations: list[Observation]) -> list[Concern]:
             matches = [
                 k
                 for k, obs in groups.items()
-                if k.tenant_id == np.tenant_id
-                and k.project_id == np.project_id
+                if (k.tenant_id, k.project_id, k.repo_id)
+                == (np.tenant_id, np.project_id, np.repo_id)
                 and set(np.items) <= {i for o in obs for i in o.items}
             ]
             if len(matches) == 1:

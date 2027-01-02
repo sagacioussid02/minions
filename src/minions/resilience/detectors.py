@@ -29,11 +29,14 @@ SAME_ON_ITEM = 3
 SAME_ACROSS = 5
 WINDOW = timedelta(hours=24)
 CHURN_THRESHOLD = 3
-NEW_TENANT_GRACE = timedelta(hours=48)
 
 
 @dataclass(frozen=True)
 class Observation:
+    """One observation. Items and evidence are canonical (sorted, unique,
+    non-blank) and evidence is never empty, so the same event always has
+    the same receipt key: (detector, scope, cause key, evidence)."""
+
     detector: Detector
     tenant_id: str
     project_id: str
@@ -45,6 +48,27 @@ class Observation:
         str  # crew_failure | waiting_on_owner | stopped | unknown | hypothesis | corroborated | ...
     )
     reason: str
+
+    def __post_init__(self) -> None:
+        for name in ("tenant_id", "project_id", "cause_key"):
+            if not str(getattr(self, name)).strip():
+                raise ValueError(f"an observation needs its {name}")
+        evidence = tuple(sorted({e.strip() for e in self.evidence if e.strip()}))
+        if not evidence:
+            raise ValueError("an observation needs source evidence")
+        object.__setattr__(self, "evidence", evidence)
+        object.__setattr__(self, "items", tuple(sorted({i for i in self.items if i.strip()})))
+
+    @property
+    def receipt_key(self) -> tuple[str, str, str, str | None, str, tuple[str, ...]]:
+        return (
+            self.detector,
+            self.tenant_id,
+            self.project_id,
+            self.repo_id,
+            self.cause_key,
+            self.evidence,
+        )
 
 
 def _obs(
@@ -72,23 +96,18 @@ def _obs(
 
 
 def no_progress(p: ProjectPicture, now: datetime) -> list[Observation]:
-    """A project with nothing due is not failing, however new or quiet it
-    is. A new project within its grace period raises nothing yet."""
+    """The picture's own repository's delivery state. Nothing due is not a
+    failure; a due, authorized deliverable with no verified delivery is,
+    however new the project (no grace hides a known miss)."""
     state, reason = classify_progress(p, now)
     if state in (ProgressState.NON_ACTIONABLE, ProgressState.VERIFIED_EMPTY, ProgressState.HEALTHY):
-        return []
-    if (
-        state is ProgressState.CREW_FAILURE
-        and p.onboarded_at is not None
-        and now - p.onboarded_at < NEW_TENANT_GRACE
-    ):
         return []
     return [
         _obs(
             p,
             "no_progress",
             f"no_progress:{state.value}",
-            repo_id=None,
+            repo_id=p.scope.repo_id,
             items=p.due_items,
             evidence=(f"picture:{p.generation}",),
             label=state.value,
