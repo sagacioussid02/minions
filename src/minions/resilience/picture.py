@@ -166,25 +166,33 @@ AMBIGUOUS = "ambiguous"
 
 def current_checks(checks: tuple[CheckFact, ...], head: str) -> dict[tuple[str, str], CheckFact]:
     """The current attempt per (workflow, name) among pinned checks at
-    ``head``: the single highest known attempt. Several runs with no
-    ordering, or a tie, give a check whose conclusion is ``ambiguous``."""
+    ``head``. Attempt numbers order attempts of one run only: runs with
+    different ids have no verified order, so more than one run is
+    ``ambiguous``. Within the run, the single highest known attempt wins;
+    an unknown attempt number, a tie, or one run and attempt recorded with
+    two different conclusions is ``ambiguous`` too."""
     groups: dict[tuple[str, str], list[CheckFact]] = {}
     for c in checks:
         if c.pinned and c.sha == head:
             groups.setdefault((c.workflow, c.name), []).append(c)
     out: dict[tuple[str, str], CheckFact] = {}
     for key, cs in groups.items():
-        runs = {(c.run_id, c.attempt): c for c in cs}
-        if len(runs) == 1:
-            out[key] = next(iter(runs.values()))
+        first = cs[0]
+        amb = CheckFact(first.sha, first.workflow, first.name, AMBIGUOUS, None, first.run_id)
+        if len({c.run_id for c in cs}) != 1:
+            out[key] = amb
             continue
-        top = max(c.attempt for c in runs.values())
-        best = [c for c in runs.values() if c.attempt == top]
-        if top > 0 and len(best) == 1:
-            out[key] = best[0]
+        by_attempt: dict[int, set[tuple[str, object]]] = {}
+        for c in cs:
+            by_attempt.setdefault(c.attempt, set()).add((c.conclusion, c.failure))
+        if any(len(v) > 1 for v in by_attempt.values()):
+            out[key] = amb
+            continue
+        attempts = sorted(by_attempt)
+        if len(attempts) == 1:
+            out[key] = next(c for c in cs if c.attempt == attempts[0])
+        elif attempts[0] <= 0:
+            out[key] = amb  # an attempt with no number cannot be ordered
         else:
-            first = best[0]
-            out[key] = CheckFact(
-                first.sha, first.workflow, first.name, AMBIGUOUS, None, first.run_id
-            )
+            out[key] = next(c for c in cs if c.attempt == attempts[-1])
     return out

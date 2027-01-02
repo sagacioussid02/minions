@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from minions.resilience.picture import Attempt, CheckFact, ProjectPicture, ReadOutcome
+from minions.resilience.picture import (
+    Attempt,
+    CheckFact,
+    ProjectPicture,
+    ReadOutcome,
+    current_checks,
+)
 from minions.resilience.progress import MAX_PICTURE_AGE, ProgressState, classify_progress
 
 Detector = Literal[
@@ -134,12 +140,9 @@ def _bound_attempts(p: ProjectPicture, now: datetime) -> list[Attempt]:
         prev = seen.get(a.attempt_id)
         if prev is None:
             seen[a.attempt_id] = a
-        elif (prev.item, prev.repo_id, prev.outcome, prev.failure) != (
-            a.item,
-            a.repo_id,
-            a.outcome,
-            a.failure,
-        ):
+        elif prev != a:
+            # Only an exact replay collapses. Any difference in item, repo,
+            # source, time, outcome, failure or provenance is a conflict.
             conflicted.add(a.attempt_id)
     return [a for i, a in seen.items() if i not in conflicted and _in_window(a.at, now)]
 
@@ -185,14 +188,10 @@ def correlated_failure(p: ProjectPicture, now: datetime) -> list[Observation]:
     fresh = p.fresh(now, MAX_PICTURE_AGE)
     shared: dict[tuple[str, str, str, str], dict[int, CheckFact]] = defaultdict(dict)
     for pr in p.open_prs:
-        for c in pr.checks:
-            if (
-                c.conclusion == "failure"
-                and c.pinned
-                and c.sha == pr.head_sha
-                and c.failure is not None
-                and c.failure.key
-            ):
+        if pr.checks_read is not ReadOutcome.COMPLETE:
+            continue  # an incomplete read of a PR's checks proves nothing
+        for c in current_checks(pr.checks, pr.head_sha).values():
+            if c.conclusion == "failure" and c.failure is not None and c.failure.key:
                 shared[(pr.repo_id, c.workflow, c.name, c.failure.key)][pr.number] = c
     out: list[Observation] = []
     for (repo, workflow, name, key), by_pr in shared.items():

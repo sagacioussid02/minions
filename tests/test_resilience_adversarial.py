@@ -77,7 +77,9 @@ def _chk(sha: str, conclusion: str = "failure", run: str = "r1", name: str = "te
 def _pr(
     n: int, repo: str = "repo-1", sha: str | None = None, checks: tuple[CheckFact, ...] = ()
 ) -> PrFact:
-    return PrFact(n, repo, sha or f"s{n}" * 8, "b", True, ("a.py",), checks)
+    return PrFact(
+        n, repo, sha or f"s{n}" * 8, "b", True, ("a.py",), checks, checks_read=ReadOutcome.COMPLETE
+    )
 
 
 DUE = {"approved_deliverable_due": True, "due_items": ("order-1",)}
@@ -148,6 +150,12 @@ def test_render_never_claims_passing_without_full_pinned_success(
 def test_render_passing_only_with_every_required_check_at_head() -> None:
     text = render_picture(_pic(head_checks=(_chk(HEAD, "success"),), required_checks=REQ), now=NOW)
     assert "required checks passing" in text
+
+
+def test_pr_with_unconfigured_checks_read_is_not_passing() -> None:
+    pr = replace(_pr(5), checks_read=ReadOutcome.NOT_CONFIGURED)
+    text = render_picture(_pic(open_prs=(pr,), required_checks=REQ), now=NOW)
+    assert "not known to pass" in text
 
 
 def test_pr_with_no_checks_is_not_passing() -> None:
@@ -397,3 +405,55 @@ def test_evidence_order_is_canonical_and_conflicts_refused() -> None:
 def test_observation_without_evidence_is_refused() -> None:
     with pytest.raises(ValueError):
         _o("same_failure", "repo-1", "failure:k", ("", " "))
+
+
+# ---- r3 residuals: current PR evidence, cross-run order, attempt provenance ---------
+
+
+def test_pr_reruns_that_passed_are_not_current_failures() -> None:
+    prs = []
+    for n in (1, 2):
+        pr = _pr(n)
+        prs.append(
+            replace(
+                pr,
+                checks=(
+                    _at("failure", 1, f"r{n}", pr.head_sha),
+                    _at("success", 2, f"r{n}", pr.head_sha),
+                ),
+            )
+        )
+    assert correlated_failure(_pic(open_prs=tuple(prs)), NOW) == []
+
+
+def test_partial_pr_checks_never_corroborate() -> None:
+    pr = _pr(7)
+    pr = replace(pr, checks=(_chk(pr.head_sha, run="r7"),), checks_read=ReadOutcome.PARTIAL)
+    assert (
+        correlated_failure(_pic(open_prs=(pr,), head_checks=(_chk(HEAD, run="main"),)), NOW) == []
+    )
+
+
+def test_attempts_of_different_runs_are_not_ordered() -> None:
+    p = _pic(
+        head_checks=(_at("success", 5, "run-a"), _at("pending", 1, "run-b")), required_checks=REQ
+    )
+    text = render_picture(p, now=NOW)
+    assert "required checks passing" not in text and "not known to pass" in text
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_one_run_attempt_with_two_conclusions_is_ambiguous(order: int) -> None:
+    checks = (_at("success", 1), _at("failure", 1))[::order]
+    p = _pic(head_checks=checks, required_checks=REQ)
+    text = render_picture(p, now=NOW)
+    assert "required checks passing" not in text and "FAILING" not in text
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_attempt_receipt_with_two_times_is_a_conflict(order: int) -> None:
+    fresh = [_att(i) for i in range(3)]
+    stale = replace(fresh[0], at=NOW - timedelta(days=3))
+    atts = tuple(([stale] + fresh)[::order])
+    obs = same_failure(_pic(attempts=atts), NOW)
+    assert obs == []  # a0 is conflicted, leaving two: below the threshold either way
