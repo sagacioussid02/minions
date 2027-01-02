@@ -182,3 +182,56 @@ def test_store_refuses_a_cause_held_by_another_id_with_no_orphans(pg: Any) -> No
         c.execute(f"SET search_path TO {pg.execute('SHOW search_path').fetchone()[0]}")
         n = c.execute("SELECT count(*) FROM resilience_observations").fetchone()
     assert n is not None and n[0] == 0
+
+
+@pytest.mark.parametrize("project", ["\t", "p\n", " p", ""])
+def test_db_refuses_untrimmed_scope(pg: Any, project: str) -> None:
+    import psycopg
+
+    with pg.transaction():
+        pg.execute("SET LOCAL ROLE minions_app")
+        pg.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
+        with pytest.raises(psycopg.errors.CheckViolation), pg.transaction():
+            pg.execute(
+                "INSERT INTO resilience_concerns (tenant_id, concern_id, project_id, repo_id,"
+                " cause_key, episode, opened_at) VALUES (%s, %s, %s, NULL, 'k', 1, now())",
+                (T, "f" * 32, project),
+            )
+
+
+def test_db_refuses_a_second_receipt_id_for_one_observation(pg: Any) -> None:
+    import psycopg
+
+    insert = (
+        "INSERT INTO resilience_observations (tenant_id, receipt_id, concern_id, detector,"
+        " label, reason, evidence, observed_at)"
+        " VALUES (%s, %s, %s, 'same_failure', 'x', 'r', %s, now())"
+    )
+    with pg.transaction():
+        pg.execute("SET LOCAL ROLE minions_app")
+        pg.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
+        pg.execute(_INSERT_CONCERN, (T, "c" * 32, None))
+        pg.execute(insert, (T, "1" * 32, "c" * 32, ["a", "b"]))
+        with pytest.raises(psycopg.errors.UniqueViolation), pg.transaction():
+            pg.execute(insert, (T, "2" * 32, "c" * 32, ["a", "b"]))
+        with pytest.raises(psycopg.errors.CheckViolation), pg.transaction():
+            pg.execute(insert, (T, "3" * 32, "c" * 32, ["b", "a"]))  # reordered is refused
+
+
+def test_store_refuses_an_observation_held_by_another_receipt_id(pg: Any) -> None:
+    from minions.resilience.store import concern_id
+
+    store = PostgresConcernStore()
+    (rec,) = store.record([_concern(_obs(("a1",)))], NOW)
+    cid = concern_id(T, "p", "org/repo", "k1")
+    assert rec.concern_id == cid
+    pg.execute(
+        "INSERT INTO resilience_observations (tenant_id, receipt_id, concern_id, detector,"
+        " label, reason, evidence, observed_at)"
+        " VALUES (%s, %s, %s, 'same_failure', 'x', 'r', %s, now())",
+        (T, "9" * 32, cid, ["b1"]),
+    )
+    with pytest.raises(ConcernStoreError):
+        store.record([_concern(_obs(("b1",)))], NOW)
+    (after,) = store.list_for(T, "p")
+    assert after.count == 2  # the raw row plus the first receipt; nothing new written

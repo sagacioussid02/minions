@@ -7,21 +7,31 @@
 -- RLS is strict like 0072-0076: an absent or empty app.tenant_id GUC sees no
 -- rows. The app role may SELECT and INSERT only.
 
--- Evidence is canonical at the persistence boundary: at least one id, each
--- non-NULL, non-blank, already trimmed, and no duplicates.
+-- Text is canonical at the persistence boundary, as the Python store makes
+-- it: non-empty, with no leading or trailing whitespace of any kind (tabs
+-- and newlines included). Evidence holds at least one such id, no NULL, no
+-- duplicate, in byte (C collation) order, which is Python's sort order for
+-- UTF-8, so one observation has exactly one stored form.
+CREATE OR REPLACE FUNCTION resilience_text_ok(t text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
+    SELECT t <> '' AND t !~ '(^\s|\s$)'
+$fn$;
+
 CREATE OR REPLACE FUNCTION resilience_evidence_ok(ids text[]) RETURNS boolean
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $fn$
     SELECT cardinality(ids) >= 1
-       AND NOT EXISTS (SELECT 1 FROM unnest(ids) e WHERE e IS NULL OR e = '' OR e <> btrim(e))
-       AND (SELECT count(DISTINCT e) FROM unnest(ids) e) = cardinality(ids)
+       AND NOT EXISTS (
+           SELECT 1 FROM unnest(ids) e WHERE e IS NULL OR NOT resilience_text_ok(e)
+       )
+       AND ids = ARRAY(SELECT DISTINCT e COLLATE "C" AS e FROM unnest(ids) e ORDER BY 1)
 $fn$;
 
 CREATE TABLE IF NOT EXISTS resilience_concerns (
     tenant_id   UUID NOT NULL,
     concern_id  TEXT NOT NULL CHECK (concern_id ~ '^[0-9a-f]{32}$'),
-    project_id  TEXT NOT NULL CHECK (project_id <> '' AND project_id = btrim(project_id)),
-    repo_id     TEXT CHECK (repo_id IS NULL OR (repo_id <> '' AND repo_id = btrim(repo_id))),
-    cause_key   TEXT NOT NULL CHECK (cause_key <> '' AND cause_key = btrim(cause_key)),
+    project_id  TEXT NOT NULL CHECK (resilience_text_ok(project_id)),
+    repo_id     TEXT CHECK (repo_id IS NULL OR resilience_text_ok(repo_id)),  -- NULL = project-level
+    cause_key   TEXT NOT NULL CHECK (resilience_text_ok(cause_key)),
     episode     INTEGER NOT NULL DEFAULT 1 CHECK (episode >= 1),
     opened_at   TIMESTAMPTZ NOT NULL,
     -- concern_id is a canonical digest of (tenant, project, repo, cause,
@@ -45,6 +55,9 @@ CREATE TABLE IF NOT EXISTS resilience_observations (
     evidence     TEXT[] NOT NULL CHECK (resilience_evidence_ok(evidence)),
     observed_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (tenant_id, receipt_id),
+    -- one receipt per observation: the same concern, detector and canonical
+    -- evidence under a second receipt id is refused by the database
+    CONSTRAINT resilience_observations_logical UNIQUE (tenant_id, concern_id, detector, evidence),
     CONSTRAINT resilience_observations_concern FOREIGN KEY (tenant_id, concern_id)
         REFERENCES resilience_concerns (tenant_id, concern_id)
 );

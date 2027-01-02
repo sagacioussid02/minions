@@ -74,17 +74,20 @@ class PostgresConcernStore:
                     raise ConcernStoreError("concern id collides with a different stored identity")
                 for o in c.observations:
                     rid = receipt_id(cid, o)
-                    cur.execute(
-                        """
-                        INSERT INTO resilience_observations
-                            (tenant_id, receipt_id, concern_id, detector, label, reason,
-                             items, evidence, observed_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (tenant_id, receipt_id) DO NOTHING
-                        """,
-                        (k.tenant_id, rid, cid, o.detector, o.label, o.reason,
-                         list(o.items), list(o.evidence), now),
-                    )  # fmt: skip
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO resilience_observations
+                                (tenant_id, receipt_id, concern_id, detector, label, reason,
+                                 items, evidence, observed_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (tenant_id, receipt_id) DO NOTHING
+                            """,
+                            (k.tenant_id, rid, cid, o.detector, o.label, o.reason,
+                             list(o.items), list(o.evidence), now),
+                        )  # fmt: skip
+                    except psycopg.errors.UniqueViolation as e:
+                        raise ConcernStoreError("another receipt id holds this observation") from e
                     cur.execute(
                         "SELECT concern_id, detector, label, reason, items, evidence"
                         " FROM resilience_observations WHERE tenant_id = %s AND receipt_id = %s",
