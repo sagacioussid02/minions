@@ -236,9 +236,41 @@ never declared the same state on time alone either. Symmetrically,
 where a reading's watermark is absent, unreadable, or from a
 different generation scheme than the reading it is compared with,
 the two are **not comparable**: the comparison reports unverifiable
-(D6), unless other independently reconstructible evidence — the
-retained membership evidence, below — proves equivalence or
-divergence on its own. And where the authoritative store cannot
+(D6), subject only to the exception defined next.
+
+**The exception is narrow, and the retained membership evidence
+does not meet it.** The retained evidence (below) — the item
+identities and membership digest a reading carries — is an *output*
+of the read that produced the count: a digest or list copied from
+the computed answers is the answer describing itself, and it cannot
+vouch for the state it was computed from. Two readings with no
+comparable marker can legitimately return six identities and then
+twenty-one after a manifest rebind or a newer observation; their
+two different retained lists cannot prove serving divergence or
+name a layer. Two equal retained lists likewise cannot prove that
+both readings did not omit the same eligible items. The exception
+is met only by **independently reconstructed evidence**: the
+count's complete scoped input set, re-derived from the
+authoritative stores — never copied from either reading's retained
+identities or digest — for each reading's actual scope and window,
+with the provenance of each actual read recorded (which store,
+which scope and window, read when), so the reconstruction itself
+shows whether the two readings were taken over the same inputs or
+over inputs that provably changed. Only that establishes
+equivalence (the same complete inputs, so a differing served value
+is an actual contradiction) or a genuine difference of state
+(inputs provably changed). Partial, truncated, sampled or unbound
+membership — a retained list cut at its bound, a digest with no
+list behind it, identities with no read provenance — never meets
+the exception, however neatly it matches. Where such a
+reconstruction is impossible or incomplete, the readings stay not
+comparable and the comparison reports unverifiable. A count
+registered not comparable across requests (below) stays
+noncomparable unless independently verified evidence of exactly
+this kind supports the independently scoped comparison. This fence
+governs **cross-request** comparison only: the bound same-response
+comparison of D6 — the four artifacts for one request — stands on
+its own and is neither widened nor narrowed by it. And where the authoritative store cannot
 supply a trustworthy change watermark for a count at all, the count
 is registered **not comparable across requests** (D1): disputes
 about it report unverifiable by rule, however precise its
@@ -289,6 +321,17 @@ redaction and retention discipline. This is what makes a disputed
 count independently reconstructible: the same count over the same
 source snapshot must name the same membership, and an identical count
 with different membership is a different claim, not a match.
+
+Note what the retained evidence is and is not. It is the read's own
+record of its membership — the checklist an independent
+reconstruction is verified against, and, under an equivalent source
+identity, what makes two readings of the same state comparable —
+but it is a product of the read, not an independent witness to the
+state it was computed from. The cross-request exception above is
+therefore never satisfied by retained identities or digests alone,
+however complete they look; it is satisfied only by the
+reconstruction itself, from the authoritative stores, with each
+read's provenance.
 
 No migration: like A1's F2 receipt, the block is computed per response
 and the receipt is a structured log line; a durable store needs
@@ -663,8 +706,17 @@ surface working. (Step labels are the task numbers in `tasks.md`.)
   same unchanged mirror generation at different request timestamps,
   one serving 6 and the other 21, report diverged — never two
   states — and the same pair under a changed or unknown generation
-  reports not comparable / unverifiable unless other independently
-  reconstructible evidence proves it.
+  reports not comparable / unverifiable.
+  Three companion fixtures pin the exception's fence. An unknown
+  marker with different retained lists — six identities, then
+  twenty-one, as a manifest rebind would produce — reports
+  unverifiable: the lists are outputs of the two reads and prove
+  neither divergence nor a culprit. A genuine complete independent
+  reconstruction of the same scoped inputs for both reads, with each
+  read's provenance, against one reading's served 21 reports
+  diverged. And a partial or truncated retained list that happens to
+  match across the two readings establishes nothing — not a match,
+  not equivalence.
   This is source-level scope evidence for the identity definition;
   it is not the RCA of the live 21-vs-6 incident, and it prescribes
   no new migration.
