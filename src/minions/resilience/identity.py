@@ -76,7 +76,12 @@ def _structured(ev: FailureEvidence) -> dict[str, object] | None:
     """
     if ev.kind == "test":
         tests = _clean(ev.test_ids)
-        if ev.workflow.strip() and ev.check.strip() and tests and all(t.strip() for t in ev.test_ids):
+        if (
+            ev.workflow.strip()
+            and ev.check.strip()
+            and tests
+            and all(t.strip() for t in ev.test_ids)
+        ):
             return {
                 "kind": "test",
                 "workflow": ev.workflow.strip(),
