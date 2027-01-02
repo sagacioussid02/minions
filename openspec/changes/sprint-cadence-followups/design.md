@@ -1,5 +1,8 @@
 # Design: sprints on time, answers followed up
 
+r5 (owner amendment, Jan 2): a per-sprint KPI snapshot with both KPI sets
+and per-seat rows, and a required response to every missed KPI (D4b).
+
 r3 (Dot's r2): windows chain from the predecessor's end (D1), a durable
 carry-over reference before reconciliation and T11 only as the real handoff
 (D4), and held items in a partial start (D3b).
@@ -43,7 +46,7 @@ change, not parallel implementations. Both owner decisions default to deny.
   one-hour frozen payload under a weekly cadence) is refused and recorded as
   `said_vs_did`. A window that actually started and is still running past
   its end is **not** abandoned: its canonical close is re-enqueued and runs
-  as a late close or recovery. Its KPI judgment observes the evidence pinned
+  as a late close or recovery. Its KPI snapshot observes the evidence pinned
   at the window's cutoff, not the time the recovery ran; if that evidence
   cannot be reconstructed, the judgment is **unverified**, and later
   evidence is never substituted as if it were on time. The next window's
@@ -58,7 +61,7 @@ change, not parallel implementations. Both owner decisions default to deny.
 The close pass's end visit writes the terminal receipt at window end,
 whatever is unfinished, under D1's fence. The terminal receipt releases the
 next window; inside a window the existing in-flight rule stands. The closed
-window's KPI judgment is immutable once written (later merges append
+window's KPI snapshot (D4b) is immutable once written (later merges append
 fulfillment records, as today).
 
 ## D3. A speculative draft, reconciled at close
@@ -67,7 +70,7 @@ fulfillment records, as today).
   immutable revision with a cutoff time, built on the evidence available at
   the cutoff. It is shown to the owner as provisional.
 - At the terminal close, a **reconciliation** step runs once, atomically,
-  over the final evidence: the KPI judgment, the retro (when written), and
+  over the final evidence: the KPI snapshot, the retro (when written), and
   the carried items (D4). It produces a versioned delta against the draft.
   - **No material change:** the approved orders of the draft may start; the
     late retro and lessons are linked to the new window as a record.
@@ -155,9 +158,50 @@ Two distinct records, to break the close/reconcile/start cycle:
   authorized scope by itself.
 - Independent work in the new window proceeds regardless.
 
+## D4b. The sprint KPI snapshot (owner amendment, Jan 2)
+
+At the terminal close, one immutable **KPI snapshot** is written for the
+window, pinned to the window's cutoff evidence, under the same fence as the
+close receipt. It holds both existing KPI sets, computed by their existing
+code, never re-derived:
+
+- **Delivery floor** (delivery-floor-owner-feedback, `sprint_audit`):
+  `crew_ready`, `merged`, `waiting_on_owner`, the floor target and its
+  verdict (met, below floor, waived by the owner).
+- **Leadership KPIs** (leadership-kpis, `kpis/`): every KPI defined for the
+  project, today `changes_with_tests`, `ci_pass_rate`, `ci_duration` and
+  `rework_rate`, each with its value for the window, its target and
+  direction, and whether it met the target.
+- **Carry-over counts:** items planned, finished, carried (by reference,
+  D4), and dropped, each with its canonical work id.
+
+A KPI whose input cannot be read is recorded as **unknown**, never as zero
+or met. A value first recorded in a recovery close follows D1 (cutoff
+evidence or unverified). A KPI definition added later applies from the
+next window; past snapshots are never recomputed.
+
+**Per seat.** Each item in the snapshot carries the crew seat that owned it
+when the window closed (the existing seat id from `team/seats`). The
+snapshot records per seat: items owned, finished, carried and dropped, and
+the seat's review outcomes already recorded by engineer-learning. A carried
+item keeps its owning seat in the carry-over reference, so the next window
+shows whose work carried. This is a record for learning and planning; it is
+not a score that gates dispatch, and it is never shown outside the tenant.
+
+**A response to every miss.** The next plan (D3's draft, and again after
+reconciliation) must carry a **KPI response** for each KPI in the last
+snapshot that missed its target or is unknown: what the plan changes
+because of it (an item, a reshaped item, a process step), or an explicit
+"no change" with its reason. A response is **applied** only when the item
+it names finishes and the next snapshot shows the effect; otherwise it is
+recorded as planned, not applied. A plan that lacks a response for a missed
+or unknown KPI is incomplete and is not offered for approval. Per-seat
+carry-over feeds the response: a seat whose items carried twice is named in
+the plan's response.
+
 ## D5. Retro into the next plan
 
-The terminal close writes the KPI judgment and, for projects in scope
+The terminal close writes the KPI snapshot (D4b) and, for projects in scope
 (owner decision 2, default: the existing knowledge cohort only), the retro
 through K-4. The next draft presents them; D3's reconciliation and K-5
 states decide what counts as applied.
@@ -218,6 +262,9 @@ Follow-up replies are projections of receipts, never claims:
   eligible items is a missed window; a feature dependency blocks its bug.
 - A carried open PR is referenced, not reissued; a reworded duplicate is
   refused at dispatch; a late merge is credited once.
+- A closed window's snapshot holds both KPI sets, carry-over counts and
+  per-seat rows; an unreadable KPI is unknown; the next plan carries a
+  response for every missed or unknown KPI or is not offered.
 - Crash, retry and duplicate delivery of an answer produce one effect and
   an honest reply; a missing consumer gives "can't".
 - A merge answer on the wrong repo's PR number, a stale revoke-regrant, an

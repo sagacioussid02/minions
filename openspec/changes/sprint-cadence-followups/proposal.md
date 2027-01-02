@@ -72,8 +72,13 @@ only):
    records the real handoff later, once the next sprint has started and the
    old claim has ended; a reference whose work merged in the meantime is
    fulfilled and never run again.
-4. **The next plan learns from the last.** The close writes the sprint's KPI
-   result and, for projects in scope (owner decision 2; by default the
+4. **The next plan learns from the last.** The close writes an immutable KPI
+   snapshot for the sprint: the delivery floor (PRs the crew got ready,
+   merged, and left waiting on the owner), the leadership KPIs (changes
+   with tests, CI pass rate, CI time, rework rate), carry-over counts, and
+   a per-seat view of whose work finished or carried. The next plan must
+   answer every missed or unknown KPI with what it changes, or why not.
+   Also, for projects in scope (owner decision 2; by default the
    existing knowledge cohort only), a retro. The next plan must read them
    and say what it changes because of them. Lessons go through the
    knowledge layer's lesson path (K-5).

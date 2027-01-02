@@ -32,25 +32,55 @@ Sprint windows SHALL be logical UTC intervals keyed by tenant, project and windo
 - **THEN** it is finalized missed with reason waiting on the owner, and it never reopens
 
 ### Requirement: Sprints close on time
-A sprint SHALL close at its window end whether or not its items finished, under the window's fenced claim, and its terminal receipt SHALL release the next window. The closed window's KPI judgment SHALL be immutable; later merges SHALL only append fulfillment records.
+A sprint SHALL close at its window end whether or not its items finished, under the window's fenced claim, and its terminal receipt SHALL release the next window. The closed window's KPI snapshot SHALL be immutable; later merges SHALL only append fulfillment records.
 
 #### Scenario: Unfinished work at window end
 - **WHEN** a sprint reaches window end with two items unfinished
 - **THEN** it closes on time, its KPIs record the two items as missed, and the next window is released
 
+### Requirement: A KPI snapshot per sprint
+At the terminal close, one immutable KPI snapshot SHALL be written for the window, pinned to its cutoff evidence, holding the delivery floor (crew-ready, merged and waiting-on-owner counts, target and verdict), every leadership KPI defined for the project (value, target, direction, met or missed), carry-over counts (planned, finished, carried, dropped), and per-seat rows (items owned, finished, carried and dropped, with recorded review outcomes). A KPI whose input cannot be read SHALL be unknown, never zero or met. A carried item SHALL keep its owning seat in its carry-over reference. Past snapshots SHALL NOT be recomputed, and per-seat rows SHALL NOT gate dispatch.
+
+#### Scenario: Both KPI sets recorded
+- **WHEN** a sprint closes with two items merged, one carried and the CI pass rate below target
+- **THEN** its snapshot records the floor counts and verdict, each leadership KPI with its target and whether it was met, and the carry-over counts
+
+#### Scenario: Unreadable KPI
+- **WHEN** the CI data for the window cannot be read
+- **THEN** CI pass rate and CI time are recorded as unknown, not zero or met
+
+#### Scenario: Whose work carried
+- **WHEN** an item owned by engineer seat 2 is carried
+- **THEN** the snapshot's row for seat 2 counts it as carried, and the carry-over reference keeps seat 2 as its owner
+
+### Requirement: The next plan answers every missed KPI
+The next plan SHALL carry a KPI response for each KPI in the last snapshot that missed its target or is unknown: what it changes because of it, or an explicit no change with a reason. A plan missing a response for a missed or unknown KPI SHALL NOT be offered for approval. A response SHALL count as applied only when the item it names finishes and the next snapshot shows the effect. A seat whose items carried twice SHALL be named in the response.
+
+#### Scenario: Missed CI pass rate
+- **WHEN** the last snapshot shows CI pass rate below target
+- **THEN** the next plan names an item or process step that addresses it, or records no change with a reason
+
+#### Scenario: Plan without a response
+- **WHEN** a draft plan has no response for a missed KPI
+- **THEN** it is not offered for approval until the response is added
+
+#### Scenario: Response planned but not applied
+- **WHEN** the item named in a KPI response does not finish in the window
+- **THEN** the response is recorded as planned, not applied
+
 ### Requirement: The next plan learns from the last sprint
-The close SHALL write the sprint's KPI judgment and, for projects in scope under the owner's decision (by default the existing knowledge cohort), a retro through the knowledge layer. The next plan SHALL present them, and the lesson states SHALL follow the knowledge layer (presented, cited, applied only when verified). An absent, failed or stale retro SHALL be recorded as such and never presented as current.
+The close SHALL write the sprint's KPI snapshot and, for projects in scope under the owner's decision (by default the existing knowledge cohort), a retro through the knowledge layer. The next plan SHALL present them, and the lesson states SHALL follow the knowledge layer (presented, cited, applied only when verified). An absent, failed or stale retro SHALL be recorded as such and never presented as current.
 
 #### Scenario: Project out of scope
 - **WHEN** a project is not in the retro scope
-- **THEN** its close writes the KPI judgment and no retro, and the next plan presents the KPI judgment
+- **THEN** its close writes the KPI snapshot and no retro, and the next plan presents the KPI snapshot
 
 #### Scenario: Stale retro
 - **WHEN** the only retro available is older than the evidence it would inform
 - **THEN** it is marked stale and the plan does not treat it as current
 
 ### Requirement: Speculative draft reconciled at close
-The next plan SHALL be drafted at a lead time before the window ends as an immutable speculative revision with a cutoff. At the terminal close, one atomic reconciliation over the final KPI judgment, retro and carried items SHALL produce a versioned delta. An unchanged draft's approved orders MAY start; a material change SHALL supersede the draft with a new revision that needs its own approval, and an approval of a superseded revision SHALL authorize nothing. A lesson SHALL count as applied only when a plan item cites it and its outcome is verified. An unapproved proposal SHALL be withdrawn at its window's end and re-drafted on fresh evidence.
+The next plan SHALL be drafted at a lead time before the window ends as an immutable speculative revision with a cutoff. At the terminal close, one atomic reconciliation over the final KPI snapshot, retro and carried items SHALL produce a versioned delta. An unchanged draft's approved orders MAY start; a material change SHALL supersede the draft with a new revision that needs its own approval, and an approval of a superseded revision SHALL authorize nothing. A lesson SHALL count as applied only when a plan item cites it and its outcome is verified. An unapproved proposal SHALL be withdrawn at its window's end and re-drafted on fresh evidence.
 
 #### Scenario: Approved draft, then a material miss
 - **WHEN** the owner approves the draft and the closing sprint then misses a KPI that changes scope
