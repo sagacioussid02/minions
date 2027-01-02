@@ -164,8 +164,8 @@ def test_total_count_above_returned_is_truncated() -> None:
 def test_link_next_is_truncated() -> None:
     pr = {
         "number": 1,
-        "head": {"sha": PRSHA},
-        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "head": {"sha": PRSHA, "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "sha": HEAD, "repo": {"full_name": "org/repo"}},
     }
     c = _client(
         lambda req: httpx.Response(
@@ -354,8 +354,8 @@ def test_malformed_json_is_unreadable_not_an_exception() -> None:
 def test_bad_pr_number_is_unreadable(number: object) -> None:
     pr = {
         "number": number,
-        "head": {"sha": PRSHA},
-        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "head": {"sha": PRSHA, "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "sha": HEAD, "repo": {"full_name": "org/repo"}},
     }
     assert _client(
         lambda req: httpx.Response(200, json=[pr])
@@ -365,8 +365,8 @@ def test_bad_pr_number_is_unreadable(number: object) -> None:
 def test_repeated_pr_or_check_run_is_unreadable() -> None:
     pr = {
         "number": 1,
-        "head": {"sha": PRSHA},
-        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "head": {"sha": PRSHA, "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "sha": HEAD, "repo": {"full_name": "org/repo"}},
     }
     assert (
         _client(lambda req: httpx.Response(200, json=[pr, pr])).read_open_pull_requests().outcome
@@ -407,3 +407,103 @@ def test_extra_required_context_makes_the_policy_unknown() -> None:
     assert _required(_Protected(pinned), "main") == (("app:7", "tests"),)
     extra = {**pinned, "contexts": ["tests", "deploy-required"]}
     assert _required(_Protected(extra), "main") is None
+
+
+# ---- r3: nested shapes, foreign base, exact base evidence, protection shape -----------
+
+
+def _pr(**over: Any) -> dict[str, Any]:
+    pr: dict[str, Any] = {
+        "number": 1,
+        "head": {"sha": PRSHA, "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "sha": HEAD, "repo": {"full_name": "org/repo"}},
+    }
+    for path, value in over.items():
+        part, key = path.split("__")
+        pr[part] = {**pr[part], key: value}
+    return pr
+
+
+def _prs(*prs: dict[str, Any]) -> Any:
+    return _client(lambda req: httpx.Response(200, json=list(prs))).read_open_pull_requests()
+
+
+def test_valid_pr_read_is_complete() -> None:
+    res = _prs(_pr())
+    assert res.outcome == "complete" and res.items[0]["base_sha"] == HEAD
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"base__repo": "bad"},
+        {"head__repo": "bad"},
+        {"base__repo": None},
+        {"base__sha": ""},
+        {"base__sha": "xyz"},
+        {"base__ref": " "},
+        {"base__repo": {"full_name": "other/repo"}},
+    ],
+)
+def test_malformed_or_foreign_pr_is_unreadable_not_raised(over: dict[str, Any]) -> None:
+    assert _prs(_pr(**over)).outcome == "unreadable"
+
+
+def test_pr_from_a_deleted_fork_is_a_typed_partial_read() -> None:
+    res = _prs(_pr(head__repo=None))
+    assert res.outcome == "truncated" and "head repository" in res.detail
+    assert res.items[0]["head_repo"] == ""
+
+
+def test_loader_refuses_a_foreign_base_before_any_check_read() -> None:
+    from minions.resilience.loader import load_picture
+    from minions.resilience.picture import ReadOutcome, Scope
+
+    class Foreign(FakeReader):
+        def read_open_pull_requests(self, *, per_page: int = 100) -> Any:
+            self.calls.append("prs")
+            item = {
+                "number": 9,
+                "head_sha": PRSHA,
+                "head_repo": "org/repo",
+                "base_ref": "main",
+                "base_sha": HEAD,
+                "base_repo": "other/repo",
+            }
+            return SimpleNamespace(items=[item], outcome="complete", detail="")
+
+        def read_check_runs(self, sha: str, *, per_page: int = 100) -> Any:
+            self.calls.append(f"checks:{sha}")
+            return SimpleNamespace(items=[], outcome="complete", detail="")
+
+    r = Foreign()
+    pic = load_picture(r, Scope("t", "p", "org/repo"), NOW)
+    assert pic.open_prs == () and pic.prs_read is ReadOutcome.UNREADABLE
+    assert f"checks:{PRSHA}" not in r.calls
+
+
+@pytest.mark.parametrize(
+    "rsc",
+    [
+        {"checks": {}, "contexts": []},
+        {"checks": "tests", "contexts": []},
+        {"checks": [{"context": "tests", "app_id": -1}], "contexts": ["tests"]},
+        {"checks": [{"context": "tests", "app_id": "7"}], "contexts": ["tests"]},
+        {"checks": [{"context": "", "app_id": 7}], "contexts": []},
+        {"checks": [], "contexts": "tests"},
+        {"checks": [], "contexts": [" "]},
+        {"contexts": ["tests"]},
+        "strict",
+    ],
+)
+def test_malformed_protection_shape_is_unknown_policy(rsc: Any) -> None:
+    from minions.resilience.loader import _required
+
+    assert _required(_Protected(rsc), "main") is None
+
+
+@pytest.mark.parametrize("rsc", [None, {"checks": [], "contexts": []}, {"contexts": []}])
+def test_no_required_checks_is_an_empty_policy(rsc: Any) -> None:
+    from minions.resilience.loader import _required
+
+    assert _required(_Protected(rsc), "main") == ()

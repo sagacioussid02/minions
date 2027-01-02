@@ -746,27 +746,42 @@ class GitHubClient:
         if not isinstance(body, list) or not all(isinstance(pr, dict) for pr in body):
             return ReadResult([], "unreadable", "unexpected response shape")
         items: list[dict[str, Any]] = []
+        partial = False
         for pr in body:
             head, base = pr.get("head"), pr.get("base")
             number = pr.get("number")
             if not _pos_int(number) or not isinstance(head, dict) or not isinstance(base, dict):
                 return ReadResult([], "unreadable", "malformed pull request")
+            head_repo, base_repo = head.get("repo"), base.get("repo")
+            if not isinstance(base_repo, dict) or (
+                head_repo is not None and not isinstance(head_repo, dict)
+            ):
+                return ReadResult([], "unreadable", "malformed pull request repository")
             item = {
                 "number": number,
                 "head_sha": str(head.get("sha") or ""),
-                "head_repo": str((head.get("repo") or {}).get("full_name") or ""),
+                "head_repo": str((head_repo or {}).get("full_name") or ""),
                 "base_ref": str(base.get("ref") or ""),
                 "base_sha": str(base.get("sha") or ""),
-                "base_repo": str((base.get("repo") or {}).get("full_name") or ""),
+                "base_repo": str(base_repo.get("full_name") or ""),
             }
-            if not _is_sha(item["head_sha"]) or not item["base_ref"] or not item["base_repo"]:
+            if (
+                not _is_sha(item["head_sha"])
+                or not _is_sha(item["base_sha"])
+                or not str(item["base_ref"]).strip()
+            ):
                 return ReadResult([], "unreadable", "malformed pull request")
+            if str(item["base_repo"]).lower() != self.repo.lower():
+                return ReadResult([], "unreadable", "a pull request targets another repository")
+            if not item["head_repo"]:
+                partial = True  # e.g. a deleted fork: the head's origin is unknown
             items.append(item)
         if len({i["number"] for i in items}) != len(items):
             return ReadResult([], "unreadable", "repeated pull request number")
         more = 'rel="next"' in (r.headers.get("link") or "")
-        full = not more and len(body) < per_page
-        return ReadResult(items, "complete" if full else "truncated")
+        full = not more and len(body) < per_page and not partial
+        detail = "a pull request's head repository is unknown" if partial else ""
+        return ReadResult(items, "complete" if full else "truncated", detail)
 
     def read_check_runs(self, sha: str, *, per_page: int = 100) -> ReadResult:
         """Check runs on ``sha``. Every element must have a positive integer
