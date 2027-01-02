@@ -326,8 +326,23 @@ def _snap(
     reconstructed: bool = True,
 ) -> KpiSnapshot:
     cut = _cut(tenant, window, evidence=(evidence,) if evidence else ())
+    use = defs if defs is not None else DEFS
+    by_key = {d.key: d for d in use}
+
+    def digest(r: KpiReading) -> str:
+        # an unset digest takes the definition the test passes, so a test
+        # can still pin a reading to another (older) definition on purpose
+        d = by_key.get(r.key)
+        return r.definition_digest or (d.digest if d else "")
+
     bound = {
-        k: replace(r, tenant_id=tenant, window_index=window, cutoff_receipt=cut.receipt_id)
+        k: replace(
+            r,
+            tenant_id=tenant,
+            window_index=window,
+            cutoff_receipt=cut.receipt_id,
+            definition_digest=digest(r),
+        )
         for k, r in (reads if reads is not None else _reads()).items()
     }
     return build_snapshot(
@@ -336,7 +351,7 @@ def _snap(
         window_index=window,
         cutoff=cut,
         floor=FLOOR,
-        definitions=defs if defs is not None else DEFS,
+        definitions=use,
         readings=bound,
         items=items if items is not None else _items(),
         reconstructed=reconstructed,
@@ -888,3 +903,83 @@ def test_every_row_says_why_it_has_its_state() -> None:
         "ci_pass_rate": "missed",
         "rework_rate": "met",
     }
+
+
+# ---- r5: the reading side of the contract, floor ids, conflict record, item states ----
+
+
+def test_reading_for_an_older_definition_under_the_same_version_is_unknown() -> None:
+    changed = [replace(DEFS[0], unit="seconds", min_samples=2), *DEFS[1:]]
+    stale = replace(_rd("ci_pass_rate", 95.0, 3), definition_digest=DEFS[0].digest)
+    row = next(
+        r for r in _snap({"ci_pass_rate": stale}, defs=changed).kpis if r.key == "ci_pass_rate"
+    )
+    assert (row.state, row.reason) == (KpiState.UNKNOWN, "definition_mismatch")
+    fresh = replace(stale, definition_digest=changed[0].digest)
+    row = next(
+        r for r in _snap({"ci_pass_rate": fresh}, defs=changed).kpis if r.key == "ci_pass_rate"
+    )
+    assert row.state is KpiState.MET
+
+
+@pytest.mark.parametrize(
+    "floor",
+    [
+        FloorResult(
+            "crew_ready", 2, 2, 0, 2, "met", ready_prs=("", "r#2"), merged_prs=("r#1", "r#2")
+        ),
+        FloorResult("merged", 2, 2, 0, 2, "met", ready_prs=("r#1", "r#2"), merged_prs=(" ", "r#2")),
+        FloorResult(
+            "crew_ready", 2, 2, 0, 2, "met", ready_prs=("r#1", "r#1 "), merged_prs=("a", "b")
+        ),
+    ],
+)
+def test_blank_or_duplicate_floor_ids_are_unknown(floor: FloorResult) -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff=CUT,
+        floor=floor,
+        definitions=[],
+        readings={},
+        items=[],
+    )
+    assert s.floor.verdict == "unknown"
+
+
+def test_conflict_row_keeps_every_candidate_and_distinct_conflicts_differ() -> None:
+    pct = KpiDefinition("ci_duration", "v1", 10.0, "down", "%", 3)
+    sec = replace(pct, unit="seconds")
+    day = replace(pct, unit="days")
+    a = _snap(defs=[pct, sec])
+    b = _snap(defs=[pct, day])
+    (ra,) = a.kpis
+    (rb,) = b.kpis
+    assert ra.reason == "definition_conflict" and ra.candidates == tuple(
+        sorted({pct.digest, sec.digest})
+    )
+    assert ra.definition_digest != rb.definition_digest and a.snapshot_id != b.snapshot_id
+    # the conflict still gets a typed answer bound to exactly this conflict
+    plan = ProposedPlan("plan-r2", frozenset(), frozenset({"restore-ci"}))
+    ok = KpiResponse(
+        "t", "p", 6, a.snapshot_id, "plan-r2", "ci_duration", ra.definition_digest,
+        ResponseKind.EVIDENCE, "step:restore-ci",
+    )  # fmt: skip
+    assert "ci_duration" in needs_response(a)
+    assert missing_responses(a, plan, [ok]) == []
+    assert missing_responses(a, plan, [replace(ok, definition_digest=rb.definition_digest)]) == [
+        "ci_duration"
+    ]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        SnapshotItem("w1", "typo", "seat", "engineer@p#1", assignment_receipt="r"),  # type: ignore[arg-type]
+        SnapshotItem("w1", "finished", "boss", "engineer@p#1", assignment_receipt="r"),  # type: ignore[arg-type]
+    ],
+)
+def test_unknown_item_outcome_or_ownership_is_refused(item: SnapshotItem) -> None:
+    with pytest.raises(ValueError):
+        _snap(items=[item])

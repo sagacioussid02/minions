@@ -28,6 +28,10 @@ from typing import Literal
 
 ItemOutcome = Literal["finished", "carried", "dropped"]
 Ownership = Literal["seat", "shared", "stand_in", "system", "unassigned", "unknown"]
+ITEM_OUTCOMES: frozenset[str] = frozenset({"finished", "carried", "dropped"})
+OWNERSHIPS: frozenset[str] = frozenset(
+    {"seat", "shared", "stand_in", "system", "unassigned", "unknown"}
+)
 
 
 class KpiState(StrEnum):
@@ -189,13 +193,15 @@ class KpiReading:
     as_of: str = ""
     scope: str = "project"
     producer: str = ""
+    definition_digest: str = ""  # KpiDefinition.digest it was produced for
 
 
 @dataclass(frozen=True)
 class KpiRow:
     """One KPI's judged row, carrying the whole frozen definition (None
     only for a conflict), its digest and the reading's provenance, with
-    ``reason`` saying why the row has its state."""
+    ``reason`` saying why the row has its state. A conflict row keeps the
+    digests of every candidate definition in ``candidates``."""
 
     key: str
     definition_version: str
@@ -212,6 +218,7 @@ class KpiRow:
     source: str
     producer: str
     as_of: str
+    candidates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,6 +309,8 @@ def _definition_problem(d: KpiDefinition) -> str:
 def _reading_problem(d: KpiDefinition, r: KpiReading, cutoff: CutoffReceipt) -> str:
     if r.definition_version != d.version:
         return "version_mismatch"
+    if r.definition_digest != d.digest:
+        return "definition_mismatch"
     if r.source != d.source:
         return "source_mismatch"
     if r.scope != d.scope:
@@ -367,11 +376,12 @@ def _row(
     return mk(KpiState.MET, "met") if met else mk(KpiState.MISSED, "missed")
 
 
-def _conflict_row(key: str) -> KpiRow:
+def _conflict_row(key: str, defs: Iterable[KpiDefinition]) -> KpiRow:
+    candidates = tuple(sorted({d.digest for d in defs}))
     return KpiRow(
         key=key,
         definition_version="conflict",
-        definition_digest="conflict",
+        definition_digest="conflict:" + _sha(candidates),
         definition=None,
         state=KpiState.UNKNOWN,
         reason="definition_conflict",
@@ -384,6 +394,7 @@ def _conflict_row(key: str) -> KpiRow:
         source="",
         producer="",
         as_of="",
+        candidates=candidates,
     )
 
 
@@ -392,6 +403,8 @@ def _dedupe_items(items: Iterable[SnapshotItem]) -> list[SnapshotItem]:
     for it in items:
         if not it.work_id.strip():
             raise ValueError("a snapshot item needs its canonical work id")
+        if it.outcome not in ITEM_OUTCOMES or it.ownership not in OWNERSHIPS:
+            raise ValueError(f"work {it.work_id} has an unknown outcome or ownership")
         prev = by.get(it.work_id)
         if prev is None:
             by[it.work_id] = it
@@ -443,7 +456,7 @@ def build_snapshot(
     for key in sorted(by_key):
         defs = set(by_key[key])
         if len(defs) > 1:
-            rows.append(_conflict_row(key))
+            rows.append(_conflict_row(key, defs))
             continue
         reading = readings.get(key)
         why = ""
@@ -515,8 +528,10 @@ def _floor_consistent(f: FloorResult) -> bool:
         return False
     if min(f.crew_ready, f.merged, f.waiting_on_owner, f.target) < 0:
         return False
-    if len(set(f.ready_prs)) != f.crew_ready or len(set(f.merged_prs)) != f.merged:
-        return False
+    for ids, count in ((f.ready_prs, f.crew_ready), (f.merged_prs, f.merged)):
+        clean = {i.strip() for i in ids}
+        if "" in clean or len(ids) != count or len(clean) != count:
+            return False
     count = f.crew_ready if f.basis == "crew_ready" else f.merged
     if f.verdict == "met":
         return count >= f.target
@@ -607,8 +622,6 @@ def _valid(resp: KpiResponse, s: KpiSnapshot, plan: ProposedPlan, row: KpiRow | 
     ) != (s.tenant_id, s.project_id, s.window_index, s.snapshot_id, plan.revision):
         return False
     scope = row.definition_digest if row is not None else floor_scope(s)
-    if row is not None and row.definition is None:
-        return False
     if resp.definition_digest != scope:
         return False
     if not isinstance(resp.kind, ResponseKind):
