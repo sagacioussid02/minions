@@ -15,6 +15,7 @@ authorizes an effect by itself (the fenced claim and the plan revision do).
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -74,6 +75,23 @@ class LogicalWindow:
     def key(self) -> WindowKey:
         return WindowKey(self.tenant_id, self.project_id, self.index)
 
+    @property
+    def digest(self) -> str:
+        """Binds a record to this exact immutable definition (scope, index,
+        UTC bounds, cadence and its version), not just to the key."""
+        blob = "|".join(
+            (
+                self.tenant_id,
+                self.project_id,
+                str(self.index),
+                self.start.isoformat(),
+                self.end.isoformat(),
+                str(self.cadence_hours),
+                self.cadence_version,
+            )
+        )
+        return hashlib.sha256(blob.encode()).hexdigest()
+
 
 def first_window(
     tenant_id: str, project_id: str, anchor: datetime, cadence_hours: int, cadence_version: str
@@ -105,11 +123,19 @@ def next_window(prev: LogicalWindow, cadence_hours: int, cadence_version: str) -
 
 @dataclass(frozen=True)
 class PlanAuthorization:
-    """An approved plan revision bound to one window, under one fence."""
+    """An approved plan revision bound to one window definition, under one
+    fence. The store still compares fence and revision at write time."""
 
-    window: WindowKey
+    window_digest: str
     plan_revision: str
     fence_epoch: int
+
+    def valid_for(self, window: LogicalWindow) -> bool:
+        return (
+            self.window_digest == window.digest
+            and bool(self.plan_revision.strip())
+            and self.fence_epoch >= 1
+        )
 
 
 @dataclass(frozen=True)
@@ -118,11 +144,33 @@ class WindowReceipt:
     as stored. A pending decision carries no receipt."""
 
     window: WindowKey
+    window_digest: str
     disposition: Disposition
     scheduled_start: datetime
     actual_start: datetime | None
     plan_revision: str | None
     miss_reason: MissReason | None
+
+    def consistent_with(self, w: LogicalWindow) -> bool:
+        """A stored receipt is authority only if it is for this exact
+        window definition and its fields agree with its disposition."""
+        if (self.window, self.window_digest, self.scheduled_start) != (w.key, w.digest, w.start):
+            return False
+        if self.disposition is Disposition.STARTED:
+            return (
+                self.actual_start is not None
+                and _utc(self.actual_start)
+                and w.start <= self.actual_start < w.end
+                and bool((self.plan_revision or "").strip())
+                and self.miss_reason is None
+            )
+        if self.disposition is Disposition.MISSED:
+            return (
+                self.actual_start is None
+                and self.plan_revision is None
+                and self.miss_reason is not None
+            )
+        return False
 
     @property
     def delay(self) -> timedelta | None:
@@ -158,20 +206,32 @@ def decide_start(
     if not _utc(now):
         raise ValueError("now must be UTC-aware")
     if prior is not None:
-        if prior.window != window.key:
-            raise ValueError("receipt belongs to another window")
+        if not prior.consistent_with(window):
+            raise ValueError("stored receipt conflicts with this window definition")
         return StartDecision(prior.disposition, "already recorded", prior, transitioned=False)
-    bound = authorization is not None and authorization.window == window.key
+    bound = authorization is not None and authorization.valid_for(window)
     if now < window.start:
         return StartDecision(Disposition.PENDING, "window not started", None, transitioned=False)
     if now >= window.end:
         reason = MissReason.EXPIRED_BEFORE_START if bound else miss_reason
-        receipt = WindowReceipt(window.key, Disposition.MISSED, window.start, None, None, reason)
+        receipt = WindowReceipt(
+            window.key, window.digest, Disposition.MISSED, window.start, None, None, reason
+        )
         return StartDecision(Disposition.MISSED, reason.value, receipt, transitioned=True)
     if bound and authorization is not None:
         receipt = WindowReceipt(
-            window.key, Disposition.STARTED, window.start, now, authorization.plan_revision, None
+            window.key,
+            window.digest,
+            Disposition.STARTED,
+            window.start,
+            now,
+            authorization.plan_revision,
+            None,
         )
         return StartDecision(Disposition.STARTED, "plan authorized", receipt, transitioned=True)
-    wait = "authorization is for another window" if authorization is not None else miss_reason.value
+    wait = (
+        "authorization not valid for this window"
+        if authorization is not None
+        else miss_reason.value
+    )
     return StartDecision(Disposition.PENDING, wait, None, transitioned=False)

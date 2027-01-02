@@ -33,6 +33,7 @@ class CarryRef:
     origin_window: int
     work_id: str  # canonical work id
     seat: str | None  # owning seat pinned at close
+    claim_id: str  # the old claim/attempt receipt the item was under at close
     state: CarryState = CarryState.REFERENCED
     reason: str = ""
 
@@ -58,6 +59,7 @@ class OpenItem:
     work_id: str
     seat: str | None
     finished: bool | None  # None = state could not be read at the cutoff
+    claim_id: str = ""  # the claim/attempt receipt at the cutoff
 
 
 @dataclass(frozen=True)
@@ -89,14 +91,21 @@ def references_at_close(
     for (repo, work), its in sorted(grouped.items()):
         states = {it.finished for it in its}
         seats = {it.seat for it in its}
+        claims = {it.claim_id.strip() for it in its}
         if None in states:
             conflicts.append(CarryConflict(repo, work, "state unreadable at cutoff"))
         elif len(states) > 1:
             conflicts.append(CarryConflict(repo, work, "finished and unfinished records"))
         elif len(seats) > 1:
             conflicts.append(CarryConflict(repo, work, "conflicting owning seats"))
+        elif states == {False} and (len(claims) != 1 or "" in claims):
+            conflicts.append(CarryConflict(repo, work, "no single claim receipt at cutoff"))
         elif states == {False}:
-            refs.append(CarryRef(tenant_id, project_id, repo, origin_window, work, its[0].seat))
+            refs.append(
+                CarryRef(
+                    tenant_id, project_id, repo, origin_window, work, its[0].seat, claims.pop()
+                )
+            )
     return CloseRefs(tuple(refs), tuple(conflicts))
 
 
@@ -109,6 +118,7 @@ class HandoffProof:
     repo_id: str
     target_window: int
     target_started: bool
+    old_claim_id: str
     old_claim_work_id: str
     old_claim_window: int
     old_claim_terminal: bool
@@ -125,6 +135,7 @@ def may_handoff(ref: CarryRef, proof: HandoffProof) -> bool:
         == (ref.tenant_id, ref.project_id, ref.repo_id)
         and proof.target_window > ref.origin_window
         and proof.target_started
-        and (proof.old_claim_work_id, proof.old_claim_window) == (ref.work_id, ref.origin_window)
+        and (proof.old_claim_id, proof.old_claim_work_id, proof.old_claim_window)
+        == (ref.claim_id, ref.work_id, ref.origin_window)
         and proof.old_claim_terminal
     )
