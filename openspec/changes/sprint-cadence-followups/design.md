@@ -221,7 +221,13 @@ and stand-ins. Ownership is one of `seat`, `shared`, `stand_in`, `system`,
 `unassigned` or `unknown`; unknown is never filled from the current roster,
 and an item is counted once under its original owner, with the previous
 owner kept when it changed. Each carried item also lists its blockers as
-recorded (owner hold, CI or machinery failure, missing permission). The
+recorded (owner hold, CI or machinery failure, missing permission). Each
+seat row also carries the **review outcomes already recorded by
+engineer-learning** for that seat's items in the window, each with its
+canonical scope, receipt, attempt and cutoff, or `unknown` where none was
+recorded by the cutoff. Nothing new is computed or paid for to fill them:
+they are copied as recorded, never turned into a score, and never blamed
+on another seat. The
 rows are a record for learning and planning, never a score or a cause: an
 item owned by seat 2 that carried twice is not evidence that seat 2 caused
 the delay. They never gate dispatch and are readable only inside the
@@ -248,12 +254,19 @@ Completeness is checked on the draft and again after the terminal
 reconciliation (D3); if reconciliation changes the set of KPIs that need a
 response, the plan needs a new revision under A2.
 
-A response records three separate facts: **planned** (in the approved
-plan), **executed** (the named item finished) and **verified effect** (the
-next snapshot's sprint-window value moved the right way on the same frozen
-definition and comparable samples, with the named item among its
-evidence). An improvement from unrelated work, a changed sample or a
-changed target is not verified effect. Per-seat carry-over feeds the
+A response records its facts separately: **planned** (in the approved
+plan), **executed** (the named item finished), **observed improvement**
+(the next snapshot's sprint-window value moved the right way on the same
+frozen definition with comparable samples) and **verified effect**. Verified
+effect needs more than the item being among the samples while the value
+moved: it needs a discriminating link at that item, either a controlled
+comparison already available (for example the same check before and after
+the item on otherwise unchanged inputs) or an independent outcome proof
+recorded for that item (for example the flaky test it fixed stopped
+failing on its own runs). Nothing new is run or paid for to obtain it;
+without it, verified effect is `unknown` and the response stays executed
+with observed improvement. An improvement from unrelated work, a changed
+sample or a changed target is never verified effect. Per-seat carry-over feeds the
 response: a seat whose items carried in two distinct windows of the same
 project is named, with its recorded blockers, and a repeated owner-held
 carry is named as owner-held, not as a seat's failure.
