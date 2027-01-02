@@ -22,7 +22,7 @@ Each policy domain SHALL be defined by exactly one decision table, kept as a ver
 
 ### Requirement: The pure-function contract
 
-A generated module SHALL be a pure function of its facts: it SHALL perform no I/O, read no clock, environment or randomness, and SHALL return the same verdict for the same facts in both runtimes. Time SHALL be supplied as a fact by the caller. Every verdict SHALL be the domain's typed verdict — its outcome in the domain's own outcome set, the per-gate results and effective risk where the domain has them — and SHALL carry the table version, the table's content hash and a list of machine-readable reason codes in the table's stable order, for allows as well as refusals. The reason order is part of the verdict.
+A generated module SHALL be a pure function of its facts: it SHALL perform no I/O, read no clock, environment or randomness, and SHALL return the same verdict for the same facts in both runtimes. Time SHALL be supplied as a fact by the caller. Facts divide into durable facts (identities, scope, table and registry versions, consent state and epoch, head and revision, issue times and expiry instants) and the evaluation timestamp; a canonical fact digest SHALL cover durable facts only, and the evaluation timestamp SHALL NOT be part of any digest, because it differs at every honest re-check by construction. Every verdict SHALL be the domain's typed verdict — its outcome in the domain's own outcome set, the per-gate results and effective risk where the domain has them — and SHALL carry the table version, the table's content hash and a list of machine-readable reason codes in the table's stable order, for allows as well as refusals. The reason order is part of the verdict.
 
 Facts SHALL be presented in the domain schema's canonical typed form: numbers finite (NaN and ±Infinity are malformed), timestamps as instants (zone carried or normalized to UTC by the caller), enum values within the schema's closed set, and a fact that was not read distinguished from a fact read as null — the two SHALL NOT be conflated, and each yields the semantics the schema assigns it.
 
@@ -122,7 +122,7 @@ A typed, scoped merge ask within its grant window (the earlier of 24 hours and a
 
 ### Requirement: Domain 2 — cost-cap bounds verdicts consume the registry
 
-The bounds domain SHALL judge a proposed spend against facts that carry, per bound, the atomic-admission registry entry (bound identity, cap, window rule, scope identity and registry version) and the committed figure computed by that spec's shared rule. The module SHALL NOT compute committed spend, read the ledger, or redefine a bound's cap, window or scope. A refusal SHALL name the bound that failed. A fact set carrying a registry version the table does not know SHALL refuse with `registry_version_unknown`. The fact set SHALL carry the complete bound vector for the registry version it names — every applicable bound exactly once — and a subset, a duplicated bound or a bound foreign to that registry version SHALL refuse with `fact_incomplete:bound_vector`: no subset of the registered bounds can yield a pass.
+The bounds domain SHALL judge a proposed spend against facts that carry, per bound, the atomic-admission registry entry (bound identity, cap, window rule, scope identity and registry version) and the committed figure computed by that spec's shared rule. The module SHALL NOT compute committed spend, read the ledger, or redefine a bound's cap, window or scope. A refusal SHALL name the bound that failed. A fact set carrying a registry version the table does not know SHALL refuse with `registry_version_unknown`. The fact set SHALL carry the complete bound vector for the registry version it names — every applicable bound exactly once — and a subset, a duplicated bound or a bound foreign to that registry version SHALL refuse with `fact_incomplete:bound_vector`: no subset of the registered bounds can yield a pass. The set of applicable bounds SHALL be the set the registry names for the effect's scope identity at the named registry version; a caller-supplied bound vector SHALL be checked against that set and SHALL NOT define it. The enforced verdict SHALL be computed inside the atomic-admission transaction, over the applicable set so derived and the committed figures that transaction reads under its locks; a verdict computed outside the transaction (a shadow computation or a preview) SHALL NOT authorize an admission. A change in committed figures between a preview and the admission SHALL NOT by itself refuse: the in-transaction verdict judges the figures as they stand, and refuses only on headroom actually insufficient or a figure actually unknown, naming the bound.
 
 #### Scenario: The tenant bound fails
 - **WHEN** the facts carry a proposed spend whose project bound passes but whose committed-plus-proposed figure exceeds the tenant bound's cap as registered
@@ -139,6 +139,14 @@ The bounds domain SHALL judge a proposed spend against facts that carry, per bou
 #### Scenario: A display-only figure is not a bound
 - **WHEN** the facts carry the HQ weekly budget figure, which the registry records as display-only
 - **THEN** no bound verdict is derived from it; it is not among the bounds judged
+
+#### Scenario: A concurrent admission between preview and admit
+- **WHEN** a preview verdict passes a proposed spend, a concurrent admission in the same scope then lands, and the real admission is attempted
+- **THEN** the verdict is computed inside the admission transaction over the figures as they now stand: the admission proceeds if headroom still suffices, and refuses naming the bound only if headroom is now insufficient or a figure is unknown — never merely because the figures moved
+
+#### Scenario: An applicable bound the caller left out
+- **WHEN** a caller presents a bound vector omitting a bound the registry makes applicable to the effect's scope, and that bound would fail
+- **THEN** the verdict refuses with `fact_incomplete:bound_vector`: completeness is judged against the registry's set for the scope, not against the caller's vector
 
 ### Requirement: Domain 3 — owner-answer effects
 
@@ -164,7 +172,7 @@ The answer domain SHALL decide which effect, if any, an owner answer authorizes,
 
 Once a domain is flipped to enforcement, every effect site in that domain SHALL present a verdict from the current table version for the facts it acts on before effecting, and SHALL record the verdict, its reasons and its table version with the effect's existing receipt. An effect site handed a verdict from a stale table version SHALL refuse to act on it. Before the flip, the hard rule SHALL bind only the domain's already-wrapped sites, and the domain's rollout status SHALL be recorded in its table file.
 
-A verdict is evidence, not a capability. A verdict SHALL bind to one effect identity — the tenant, project and repo, and the PR and head, task, decision, question and revision the effect acts on, as the domain uses them — and to a canonical digest of the facts it judged, the consent or authorization epoch and every expiry among them. Before effecting, the site SHALL re-read the current relevant facts, re-digest them, and refuse on any mismatch; the re-check SHALL happen at the effect's own linearization point, inside the conditional claim that performs the effect (the admission transaction for domain 2, the answer record's compare-and-set for domain 3, the merge dispatch's head and gate re-check for domain 1). A stale, foreign or missing verdict SHALL refuse; the site SHALL NOT fall back to the recorded verdict. The effect's receipt SHALL record the fact digest, the table version, the content hash and the reasons, and SHALL NOT record any secret value — secrets are never facts.
+A verdict is evidence, not a capability. A verdict SHALL bind to one effect identity — the tenant, project and repo, and the PR and head, task, decision, question and revision the effect acts on, as the domain uses them — and to a canonical digest of the durable facts it judged, the consent or authorization epoch and every expiry instant among them; the evaluation timestamp SHALL NOT be part of the digest, because time always advances between verdict and effect and a digest over it would refuse every delayed effect on unchanged authority. Before effecting, the site SHALL re-decide: it SHALL re-read the current relevant facts and re-evaluate the table with trusted current time at the effect's own linearization point, inside the conditional claim that performs the effect (the answer record's compare-and-set for domain 3, the merge dispatch's head and gate re-check for domain 1), and the effect SHALL proceed only if the fresh decision yields the same typed outcome for the same effect identity. Facts that genuinely moved refuse through the fresh decision itself — revoked consent, an advanced head, an expiry instant now passed. For domain 2 there is no earlier verdict to re-decide: the enforced verdict SHALL be computed inside the admission transaction itself (per the domain 2 requirement), so computation and re-check are one act. A stale, foreign or missing verdict SHALL refuse; the site SHALL NOT fall back to the recorded verdict. The effect's receipt SHALL record the digest of the durable facts actually evaluated at the effect, the evaluation time, the table version, the content hash and the reasons, and SHALL NOT record any secret value — secrets are never facts.
 
 #### Scenario: A merge attempted on a stale verdict
 - **WHEN** a merge dispatch presents a verdict generated under an older table version than the current one
@@ -172,7 +180,7 @@ A verdict is evidence, not a capability. A verdict SHALL bind to one effect iden
 
 #### Scenario: Same version, stale facts
 - **WHEN** a verdict allows a merge under the current table version, and consent is revoked after the verdict is computed but before the dispatch effects
-- **THEN** the dispatch's re-check digests the current facts, finds the epoch moved, and refuses — the current table version does not rescue a verdict whose facts are gone
+- **THEN** the dispatch re-decides on the current facts, the fresh verdict refuses on the moved epoch, and no merge effects — the current table version does not rescue a verdict whose facts are gone
 
 #### Scenario: A verdict carried to another PR
 - **WHEN** a verdict computed for PR A at head H1 is presented to effect a merge of PR B, or of PR A at a different head
@@ -180,11 +188,15 @@ A verdict is evidence, not a capability. A verdict SHALL bind to one effect iden
 
 #### Scenario: A grant that expired in the gap
 - **WHEN** a typed merge grant's expiry passes between the verdict and the merge dispatch
-- **THEN** the re-check refuses on the expiry, even though the verdict was valid when computed
+- **THEN** the re-decision, evaluating with current time past the expiry instant, refuses — even though the verdict was valid when computed
+
+#### Scenario: Time advanced, grant still valid
+- **WHEN** a verdict allows an effect under a grant, time advances before the effect, and the grant's expiry instant has not yet passed with every durable fact unchanged
+- **THEN** the re-decision at the effect yields the same typed outcome and the effect proceeds: the advanced clock alone is not a mismatch, and the receipt records the evaluation time and the digest of the durable facts actually evaluated
 
 #### Scenario: An auditable merge
 - **WHEN** a crew merge is effected under domain 1 after its flip
-- **THEN** the merge receipt records the verdict, the reason codes, the fact digest and the table version and content hash that allowed it
+- **THEN** the merge receipt records the verdict, the reason codes, the fact digest, the evaluation time and the table version and content hash that allowed it
 
 ### Requirement: Shadow before enforcement, per domain
 

@@ -154,7 +154,16 @@ A generated module:
 - does no I/O, reads no clock, no environment and no randomness.
   Time is a fact: a caller deciding about the 24-hour grant cap
   passes `now` and the grant's issue time, and the table compares
-  them;
+  them. Facts come in two classes, and the split matters wherever a
+  verdict is later re-checked (D6). Durable facts — identities,
+  scope, table and registry versions, consent state and epoch, head
+  and revision, a grant's issue time and expiry instant — are the
+  facts a verdict's canonical digest covers. The evaluation
+  timestamp (`now`) is an input to the decision and nothing more:
+  it is never part of a digest, because it differs at every honest
+  re-check by construction, and a digest that included it would
+  stale every delayed effect even when the authority it judged is
+  unchanged;
 - is deterministic: same facts, same verdict, in both runtimes;
 - fails closed on facts it cannot judge. A required fact that is
   missing, null where the schema forbids it, or of the wrong type
@@ -278,9 +287,33 @@ bound vector for the registry version it names — every applicable
 bound, none missing, none duplicated: B2 already refuses admission
 on a partial vector, and this domain inherits the rule. A subset
 vector refuses with `fact_incomplete:bound_vector`; no subset of the
-registered bounds can yield a pass. Domain 2 lands with or after
-B2's registry task, never before it; B2's `admit` remains the
-transaction and the hold, and consumes this verdict inside it.
+registered bounds can yield a pass. Completeness is judged against
+the registry, never against the caller's paperwork: the applicable
+bound set for an effect is the set the registry names for the
+effect's scope identity at the named registry version, and a
+caller-supplied vector is evidence checked against that set, not
+the definition of it — a caller cannot make an inconvenient bound
+inapplicable by leaving it out.
+
+Domain 2 also has no carried-in verdict on its enforced path. B2's
+admission reads committed spend inside its one transaction, under
+its locks; a verdict computed before the transaction judges figures
+any concurrent admission can move, so it either refuses under load
+on a digest mismatch or merely duplicates the transaction's own
+judgement. The enforced verdict is therefore computed inside
+`admit` itself, over the registry-derived applicable set and the
+committed figures the transaction reads, and that computation is
+this domain's D6 re-check — there is no earlier verdict to carry
+across a gap. A verdict computed outside the transaction (a shadow
+computation, a preview shown to an operator) is observational only
+and never authorizes an admission. A concurrent admission landing
+between a preview and the real admission is not an error to refuse
+on: the in-transaction verdict simply judges the figures as they
+now stand — it proceeds if headroom still suffices, and refuses
+only on headroom actually insufficient or a figure actually
+unknown, naming the bound. Domain 2 lands with or after B2's
+registry task, never before it; B2's `admit` remains the
+transaction and the hold.
 
 **Domain 3 — owner-answer effects.** Facts are the typed answer (its
 kind, its target binding — tenant, canonical project id, question id
@@ -327,23 +360,42 @@ effect site re-checks both at the moment of the effect:
   repo, and the PR and head, task, decision, question and revision
   the domain's effect acts on. A verdict presented for any other
   identity is foreign and refuses;
-- the verdict carries a canonical digest of the facts it judged,
-  with the consent / authorization epoch and every expiry among
-  them. At the effect, the site re-reads the current relevant facts,
-  re-digests them, and refuses on any mismatch — stale, foreign or
-  missing evidence all refuse, they never fall back to the recorded
-  verdict;
-- the re-check happens at the effect's own linearization point, as
-  part of the conditional claim that performs the effect: inside
-  B2's admission transaction for domain 2, in the answer record's
-  compare-and-set for domain 3, and in the merge dispatch's head and
-  gate re-check for domain 1. A verdict checked earlier and carried
-  across the gap is exactly the stale-verdict failure this rules out.
+- the verdict carries a canonical digest of the durable facts it
+  judged (D3), with the consent / authorization epoch and every
+  expiry instant among them. The evaluation timestamp is not in
+  the digest (D3): time has always advanced by the time an effect
+  is checked, so a digest over `now` would refuse every delayed
+  effect even when the authority it judged is intact — and dropping
+  expiry checks to dodge that would be worse. The check at the
+  effect is therefore a re-decision, not a digest comparison: the
+  site re-reads the current relevant facts and re-evaluates the
+  table with trusted current time, and the effect proceeds only if
+  the fresh decision yields the same typed outcome for the same
+  effect identity. Anything that genuinely moved still refuses,
+  because the fresh facts judge differently: revoked consent
+  refuses on the consent facts, an advanced head refuses on the
+  head fact and the identity binding, a grant whose expiry instant
+  has passed refuses on the re-decision's own time comparison.
+  Stale, foreign or missing evidence all refuse; the site never
+  falls back to the recorded verdict;
+- the re-decision happens at the effect's own linearization point,
+  as part of the conditional claim that performs the effect: in
+  the answer record's compare-and-set for domain 3, and in the
+  merge dispatch's head and gate re-check for domain 1. Domain 2
+  is the limiting case: its enforced verdict is computed inside
+  B2's admission transaction in the first place (D5), so
+  computation and re-check are the same act and no verdict crosses
+  a gap at all. A verdict checked earlier and carried across the
+  gap is exactly the stale-verdict failure this rules out.
 
-The effect's receipt records the fact digest, the table version and
-content hash, and the reasons — enough to re-judge the effect later,
-and no more: fact values that are secrets never enter a fact set, so
-no receipt can carry one.
+The effect's receipt records the digest of the durable facts
+actually evaluated at the effect, the evaluation time, the table
+version and content hash, and the reasons — enough to re-judge the
+effect later, and no more: fact values that are secrets never enter
+a fact set, so no receipt can carry one. The digest's role in this
+design is audit, not gatekeeping: it records which durable facts
+the allowing decision judged, while the re-decision above is what
+makes that decision current.
 
 A flip also has to survive a mixed fleet. Deleting the web's copy in
 a pull request does not atomically switch the deployed worker, the
@@ -431,13 +483,14 @@ authorizes reusing its verdict for a new effect.
   the domain's facts, named in the domain's migration task.
 - **A verdict outlives its facts.** A verdict computed in good faith
   is presented after consent moved, a head advanced or a grant
-  expired. Mitigated by D6: the verdict binds to an effect identity
-  and a fact digest, and the effect site re-checks at the effect's
-  own linearization point. The residual risk is a fact the digest
-  does not cover; the domain's fact schema is therefore the complete
-  list of facts its effects depend on, and a dependency discovered
-  later is a schema change through the gate, not a caller-side
-  addition.
+  expired. Mitigated by D6: the verdict binds to an effect identity,
+  and the effect site re-decides at the effect's own linearization
+  point over freshly read facts and trusted current time — for
+  domain 2 the verdict is not even computed before that point. The
+  residual risk is a fact the re-decision does not re-read; the
+  domain's fact schema is therefore the complete list of facts its
+  effects depend on, and a dependency discovered later is a schema
+  change through the gate, not a caller-side addition.
 - **A mixed fleet enforces two policies at once.** Old executables
   outlive the flip change. Mitigated by the enforcement epoch and
   the flip fence in D6: inventory, drain, or fail-closed refusal.

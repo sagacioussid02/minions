@@ -64,9 +64,11 @@ Sidd's to approve. Paid work is not enabled by any task here.
   disagreement log is reviewed; a later rollback is a separate
   approval, not implied by this one.]** The generated module decides
   in both runtimes; merge dispatch presents a current-version
-  verdict bound to the merge's identity and fact digest, re-checks
-  the current facts at dispatch inside its head and gate re-check,
-  and records digest, version, hash and reasons on the merge
+  verdict bound to the merge's identity and fact digest, re-decides
+  at dispatch — re-evaluating the table over freshly read facts with
+  trusted current time inside its head and gate re-check (the
+  evaluation timestamp is never part of the digest) — and records
+  digest, evaluation time, version, hash and reasons on the merge
   receipt; the hand-written web gate copy is deleted in the same
   change. The flip carries the domain's enforcement epoch: every
   effect and read site (direct dispatch paths included) is
@@ -81,14 +83,22 @@ Sidd's to approve. Paid work is not enabled by any task here.
   committed figure from B2's shared rule, carried as the complete
   bound vector for the named registry version — a subset or
   duplicated vector refuses `fact_incomplete:bound_vector`. The
-  table compares and names the failed bound; it computes nothing
+  applicable bound set is the registry's set for the effect's scope
+  identity: a caller-supplied vector is checked against it and
+  never defines it. The table compares and names the failed bound;
+  it computes nothing
   and redefines nothing. An unknown registry version refuses.
   Corpus from B2's bound scenarios. Medium risk.
 - [ ] **7. Domain 2 shadow and flip (D6).** [DEFERRED — post-beta]
   Shadow inside B2's `admit` shadow phase, verdicts in the shadow
-  record only; at enforcement the verdict is consumed and re-checked
-  inside the admission transaction, which stays the effect's
-  linearization point. **[Sidd: enforcement rides B2's per-bound
+  record only; at enforcement the verdict is computed inside the
+  admission transaction itself — over the registry-derived
+  applicable set and the committed figures the transaction reads
+  under its locks — which stays the effect's linearization point; a
+  shadow or preview verdict never authorizes an admission, and a
+  concurrent admission between preview and admission is
+  re-evaluated on the figures as they stand, not refused merely
+  for having moved. **[Sidd: enforcement rides B2's per-bound
   enforcement approvals; this task adds no flip of its own and
   widens no bound.]** Medium risk.
 - [ ] **8. Domain 3 table: owner-answer effects (D5).**
@@ -112,6 +122,10 @@ Sidd's to approve. Paid work is not enabled by any task here.
   where a scenario is about machinery rather than verdicts (CI diff
   check, generation totality and overlap / predicate-version
   validation, stale-version refusal, same-version stale-fact and
-  cross-identity refusal, the mixed-fleet fence, forward-only
+  cross-identity refusal, grant re-decision across an advanced
+  clock (still valid, and expired), domain 2's in-transaction
+  verdict (concurrent admission between preview and admit, an
+  applicable bound omitted by the caller), the mixed-fleet fence,
+  forward-only
   rollback, shadow labelling), as a test of that machinery in the
   owning suite.

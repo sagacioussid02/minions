@@ -39,7 +39,11 @@ is a bug that looks like a decision.
   the merged #834 spec; (2) cost-cap bounds verdicts, consuming the
   bounds registry the atomic-admission spec (B2) defines — the
   registry stays the source for caps, windows and scopes, this change
-  does not redefine a single bound; (3) owner-answer effects, encoding
+  does not redefine a single bound, and its enforced verdict is
+  computed inside B2's admission transaction over the
+  registry-derived bound set, never carried in from a preview and
+  never completable by a caller's chosen subset; (3) owner-answer
+  effects, encoding
   the #779/#834 A5 rule that only a typed, scoped, unqualified answer
   authorizes an effect and prose stays advice.
 - The hard rule: once a domain is flipped, an effect in that domain —
@@ -48,10 +52,14 @@ is a bug that looks like a decision.
   by the effect site itself. A verdict is evidence, not a capability:
   it is bound to one effect identity (tenant, project, repo, PR, head,
   task, decision, question, revision, as the domain uses them), and
-  the effect site re-checks the current facts — consent epoch, grant
-  expiry, head, budget — at the moment of the effect, inside that
-  effect's own conditional claim, and refuses a stale, foreign or
-  expired verdict even when its table version is current.
+  the effect site re-decides at the moment of the effect —
+  re-evaluating the table over freshly read facts with trusted
+  current time, inside that effect's own conditional claim — and
+  proceeds only when the fresh decision matches, so a stale, foreign
+  or expired verdict never carries an effect even when its table
+  version is current. The clock is never part of a verdict's fact
+  digest; expiry is judged by the re-decision, not by a timestamp
+  mismatch.
 - Each domain migrates shadow-first, mirroring B2: the policy verdict
   is computed and recorded in a separate shadow record next to the
   existing path's decision, disagreements are logged with both
