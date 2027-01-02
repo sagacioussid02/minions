@@ -22,6 +22,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Literal
 
@@ -63,14 +64,24 @@ class KpiDefinition:
 
 @dataclass(frozen=True)
 class KpiReading:
-    """A bounded sprint-window reading. ``value`` None = not read."""
+    """A bounded sprint-window reading, bound to its scope, window and
+    definition version. ``value`` None = not read.
 
+    ``source`` is ``window`` (computed over the window's bounded events,
+    with one evidence id per sample) or ``owner_reported`` (with a UTC
+    as-of time). Anything else, a rolling value included, is never judged.
+    """
+
+    tenant_id: str
+    project_id: str
+    window_index: int
     key: str
+    definition_version: str
     value: float | None
     samples: int
     evidence: tuple[str, ...] = ()
-    source: str = "computed"  # computed | owner_reported
-    as_of: str = ""  # owner-reported values keep their as-of time
+    source: str = "window"
+    as_of: str = ""
 
 
 @dataclass(frozen=True)
@@ -110,6 +121,8 @@ class SnapshotItem:
     seat: str | None = None  # the seat id for seat/shared/stand_in
     previous_seat: str | None = None
     blockers: tuple[str, ...] = ()  # owner_hold | ci_failure | permission | ...
+    assignment_receipt: str = ""  # the assignment/roster revision pinned at cutoff
+    review_outcomes: tuple[str, ...] = ()  # engineer-learning receipts, as recorded
 
 
 @dataclass(frozen=True)
@@ -138,7 +151,22 @@ class KpiSnapshot:
     dropped: int
     seats: tuple[SeatRow, ...]
     unowned: tuple[tuple[str, int], ...] = field(default=())  # (ownership, count)
+    items: tuple[SnapshotItem, ...] = field(default=())  # full item records, in the digest
     snapshot_id: str = ""
+
+    @property
+    def authoritative(self) -> bool:
+        """Only a verified snapshot's counts and rows may be served to
+        planning or shown as facts; otherwise they are raw provenance."""
+        return self.verified
+
+
+def _utc_time(s: str) -> bool:
+    try:
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return t.tzinfo is not None and t.utcoffset() == timedelta(0)
 
 
 def _finite(x: float | None) -> bool:
@@ -168,9 +196,15 @@ def _row(d: KpiDefinition, r: KpiReading | None, verified: bool) -> KpiRow:
         return mk(KpiState.UNKNOWN)
     if d.target is not None and not _finite(d.target):
         return mk(KpiState.UNKNOWN)
-    if r is None or r.samples < 0:
+    if r is None or r.samples < 0 or r.definition_version != d.version:
         return mk(KpiState.UNKNOWN)
-    if r.source == "owner_reported" and not r.as_of.strip():
+    if r.source == "window":
+        if len(r.evidence) != r.samples or len(set(r.evidence)) != r.samples:
+            return mk(KpiState.UNKNOWN)
+    elif r.source == "owner_reported":
+        if not _utc_time(r.as_of):
+            return mk(KpiState.UNKNOWN)
+    else:
         return mk(KpiState.UNKNOWN)
     if r.samples < d.min_samples:
         return mk(KpiState.INSUFFICIENT_SAMPLES)
@@ -225,7 +259,12 @@ def build_snapshot(
     for key in sorted(by_key):
         defs = set(by_key[key])
         reading = readings.get(key)
-        if reading is not None and reading.key != key:
+        if reading is not None and (
+            reading.key,
+            reading.tenant_id,
+            reading.project_id,
+            reading.window_index,
+        ) != (key, tenant_id, project_id, window_index):
             reading = None
         if len(defs) > 1:
             d0 = by_key[key][0]
@@ -259,7 +298,7 @@ def build_snapshot(
         )
         for (s, o), c in sorted(per.items())
     )
-    floor_out = floor if verified else _unverified_floor(floor)
+    floor_out = floor if verified and _floor_consistent(floor) else _unverified_floor(floor)
     snap = KpiSnapshot(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -274,8 +313,25 @@ def build_snapshot(
         dropped=sum(1 for i in its if i.outcome == "dropped"),
         seats=seats,
         unowned=tuple(sorted(unowned.items())),
+        items=tuple(its),
     )
     return replace(snap, snapshot_id=_digest(snap))
+
+
+def _floor_consistent(f: FloorResult) -> bool:
+    """Counts, ids, basis, target and verdict agree with each other."""
+    if min(f.crew_ready, f.merged, f.waiting_on_owner, f.target) < 0:
+        return False
+    if len(set(f.ready_prs)) != f.crew_ready or len(set(f.merged_prs)) != f.merged:
+        return False
+    count = f.crew_ready if f.basis == "crew_ready" else f.merged
+    if f.verdict == "met":
+        return count >= f.target
+    if f.verdict == "below_floor":
+        return count < f.target
+    if f.verdict == "waived":
+        return count < f.target and bool(f.waiver_reason.strip())
+    return True
 
 
 def _unverified_floor(f: FloorResult) -> FloorResult:
@@ -306,46 +362,84 @@ class NoChangeReason(StrEnum):
     ALREADY_ADDRESSED = "already_addressed_by_open_item"
 
 
+class ResponseKind(StrEnum):
+    CHANGE = "change"
+    EVIDENCE = "evidence"
+    NO_CHANGE = "no_change"
+
+
+@dataclass(frozen=True)
+class ProposedPlan:
+    """The immutable proposed plan revision the responses belong to."""
+
+    revision: str
+    item_ids: frozenset[str]
+    process_steps: frozenset[str]
+
+
 @dataclass(frozen=True)
 class KpiResponse:
     tenant_id: str
     project_id: str
     window_index: int
     snapshot_id: str
+    plan_revision: str
     key: str  # a KPI key or "delivery_floor"
-    definition_version: str  # "" for the floor
-    kind: Literal["change", "evidence", "no_change"]
-    target: str = ""  # "item:<work id>" or "step:<process step id>" for change/evidence
+    definition_version: str  # the KPI row's, or floor_scope() for the floor
+    kind: ResponseKind
+    target: str = ""  # "item:<plan item id>" or "step:<process step id>"
     reason: NoChangeReason | None = None
 
 
-def _valid(resp: KpiResponse, s: KpiSnapshot, row: KpiRow | None) -> bool:
-    if (resp.tenant_id, resp.project_id, resp.window_index, resp.snapshot_id) != (
-        s.tenant_id,
-        s.project_id,
-        s.window_index,
-        s.snapshot_id,
-    ):
-        return False
-    if row is not None and resp.definition_version != row.definition_version:
-        return False
-    typed = resp.target.startswith(("item:", "step:")) and bool(
-        resp.target.split(":", 1)[1].strip()
-    )
-    if resp.kind == "change":
-        return typed
-    if resp.kind == "evidence":
-        allowed = row is not None and row.state in EVIDENCE_OK
-        allowed = allowed or (row is None and s.floor.verdict == "unknown")
-        return allowed and (typed or resp.reason is not None)
-    return resp.reason is not None
+def floor_scope(s: KpiSnapshot) -> str:
+    return f"floor:{s.floor.basis}:{s.floor.target}"
 
 
-def missing_responses(s: KpiSnapshot, responses: Iterable[KpiResponse]) -> list[str]:
-    """Keys still without a valid response bound to this snapshot; a plan
-    with any is not offered."""
+def _target_in_plan(target: str, plan: ProposedPlan) -> bool:
+    kind, _, ident = target.partition(":")
+    if kind == "item":
+        return ident in plan.item_ids
+    if kind == "step":
+        return ident in plan.process_steps
+    return False
+
+
+def _valid(resp: KpiResponse, s: KpiSnapshot, plan: ProposedPlan, row: KpiRow | None) -> bool:
+    if (
+        resp.tenant_id,
+        resp.project_id,
+        resp.window_index,
+        resp.snapshot_id,
+        resp.plan_revision,
+    ) != (s.tenant_id, s.project_id, s.window_index, s.snapshot_id, plan.revision):
+        return False
+    scope = row.definition_version if row is not None else floor_scope(s)
+    if resp.definition_version != scope:
+        return False
+    if not isinstance(resp.kind, ResponseKind):
+        return False
+    if resp.reason is not None and not isinstance(resp.reason, NoChangeReason):
+        return False
+    if resp.kind is ResponseKind.CHANGE:
+        return resp.reason is None and _target_in_plan(resp.target, plan)
+    if resp.kind is ResponseKind.EVIDENCE:
+        allowed = row.state in EVIDENCE_OK if row is not None else s.floor.verdict == "unknown"
+        return allowed and resp.reason is None and _target_in_plan(resp.target, plan)
+    return not resp.target and isinstance(resp.reason, NoChangeReason)
+
+
+def missing_responses(
+    s: KpiSnapshot, plan: ProposedPlan, responses: Iterable[KpiResponse]
+) -> list[str]:
+    """Keys still without a valid response bound to this snapshot and this
+    plan revision; a plan with any is not offered."""
     rows = {r.key: r for r in s.kpis}
-    answered = {r.key for r in responses if _valid(r, s, rows.get(r.key))}
+    answered = {
+        r.key
+        for r in responses
+        if (r.key == "delivery_floor" or r.key in rows)
+        and _valid(r, s, plan, rows.get(r.key) if r.key != "delivery_floor" else None)
+    }
     return [k for k in needs_response(s) if k not in answered]
 
 
@@ -362,17 +456,22 @@ def repeat_carriers(
 ) -> list[RepeatCarry]:
     """Seats (never the unassigned or unknown buckets) whose items carried
     in ``threshold`` or more distinct verified windows of this project.
-    Owner-held carries are flagged as such; this names, never blames."""
-    wins: dict[str, set[int]] = defaultdict(set)
-    blk: dict[str, set[str]] = defaultdict(set)
-    held: dict[str, list[bool]] = defaultdict(list)
-    seen: set[int] = set()
+    Owner-held carries are flagged as such; this names, never blames. A
+    window with two different snapshots is left out until resolved."""
+    by_window: dict[int, set[str]] = defaultdict(set)
+    snaps: dict[int, KpiSnapshot] = {}
     for snap in history:
         if (snap.tenant_id, snap.project_id) != (tenant_id, project_id) or not snap.verified:
             continue
-        if snap.window_index in seen:
-            continue
-        seen.add(snap.window_index)
+        by_window[snap.window_index].add(snap.snapshot_id)
+        snaps[snap.window_index] = snap
+    wins: dict[str, set[int]] = defaultdict(set)
+    blk: dict[str, set[str]] = defaultdict(set)
+    held: dict[str, list[bool]] = defaultdict(list)
+    for window, ids in sorted(by_window.items()):
+        if len(ids) != 1:
+            continue  # conflicting snapshots for one window: no attribution until resolved
+        snap = snaps[window]
         for row in snap.seats:
             if row.carried and row.ownership == "seat":
                 wins[row.seat].add(snap.window_index)

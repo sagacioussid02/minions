@@ -8,6 +8,7 @@ rows, bound typed responses, and scoped repeat carriers.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -27,10 +28,13 @@ from minions.cadence import (
     NoChangeReason,
     OpenItem,
     PlanAuthorization,
+    ProposedPlan,
+    ResponseKind,
     SnapshotItem,
     build_snapshot,
     decide_start,
     first_window,
+    floor_scope,
     may_handoff,
     missing_responses,
     needs_response,
@@ -47,7 +51,7 @@ def _w(hours: int = 1) -> LogicalWindow:
 
 
 def _auth(w: LogicalWindow, rev: str = "plan-r1") -> PlanAuthorization:
-    return PlanAuthorization(w.key, rev, 1)
+    return PlanAuthorization(w.digest, rev, 1)
 
 
 # ---- windows ---------------------------------------------------------------------
@@ -135,7 +139,7 @@ def test_authorized_but_expired_never_blames_the_owner_or_starts() -> None:
 
 def test_authorization_for_another_window_does_not_start() -> None:
     w = _w()
-    other = PlanAuthorization(next_window(w, 1, "v1").key, "r", 1)
+    other = PlanAuthorization(next_window(w, 1, "v1").digest, "r", 1)
     d = decide_start(w, T0 + timedelta(minutes=5), authorization=other)
     assert d.disposition is Disposition.PENDING
 
@@ -151,8 +155,8 @@ def test_late_visit_inside_long_window_starts() -> None:
 
 def test_references_at_close_dedupe_and_skip_finished() -> None:
     items = [
-        OpenItem("r", "w1", "engineer@p#1", False),
-        OpenItem("r", "w1", "engineer@p#1", False),
+        OpenItem("r", "w1", "engineer@p#1", False, "c1"),
+        OpenItem("r", "w1", "engineer@p#1", False, "c1"),
         OpenItem("r", "w2", None, True),
     ]
     out = references_at_close("t", "p", 6, items)
@@ -176,7 +180,10 @@ def test_conflicting_or_unreadable_state_makes_no_reference(
 
 def test_same_work_id_in_two_repos_is_two_references() -> None:
     out = references_at_close(
-        "t", "p", 6, [OpenItem("a", "w1", None, False), OpenItem("b", "w1", None, False)]
+        "t",
+        "p",
+        6,
+        [OpenItem("a", "w1", None, False, "ca"), OpenItem("b", "w1", None, False, "cb")],
     )
     assert [r.repo_id for r in out.refs] == ["a", "b"]
 
@@ -188,6 +195,7 @@ def _proof(**kw: object) -> HandoffProof:
         "repo_id": "r",
         "target_window": 7,
         "target_started": True,
+        "old_claim_id": "c1",
         "old_claim_work_id": "w1",
         "old_claim_window": 6,
         "old_claim_terminal": True,
@@ -207,23 +215,24 @@ def _proof(**kw: object) -> HandoffProof:
         {"target_window": 6},
         {"old_claim_work_id": "w9"},
         {"old_claim_window": 5},
+        {"old_claim_id": "c-other"},
     ],
 )
 def test_handoff_refuses_a_wrong_proof(kw: dict[str, object]) -> None:
-    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False)]).refs
+    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False, "c1")]).refs
     assert may_handoff(ref, _proof())
     assert not may_handoff(ref, _proof(**kw))
 
 
 def test_terminal_references_never_hand_off_again() -> None:
-    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False)]).refs
+    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False, "c1")]).refs
     for done in (ref.fulfilled(), ref.handed_off(), ref.dropped("superseded")):
         assert not may_handoff(done, _proof())
     assert ref.fulfilled().state is CarryState.FULFILLED
 
 
 def test_drop_needs_a_reason() -> None:
-    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False)]).refs
+    (ref,) = references_at_close("t", "p", 6, [OpenItem("r", "w1", None, False, "c1")]).refs
     with pytest.raises(ValueError):
         ref.dropped("  ")
 
@@ -235,14 +244,32 @@ DEFS = [
     KpiDefinition("ci_duration", "v1", 10.0, "down", "min", 3),
     KpiDefinition("rework_rate", "v1", 20.0, "down", "%", 1),
 ]
-FLOOR = FloorResult("crew_ready", 2, 2, 0, 2, "met", ready_prs=("r#1", "r#2"))
+FLOOR = FloorResult(
+    "crew_ready", 2, 2, 0, 2, "met", ready_prs=("r#1", "r#2"), merged_prs=("r#1", "r#2")
+)
+
+
+def _rd(
+    key: str,
+    value: float | None,
+    samples: int,
+    *,
+    version: str = "v1",
+    source: str = "window",
+    as_of: str = "",
+    evidence: tuple[str, ...] | None = None,
+) -> KpiReading:
+    ev = evidence if evidence is not None else tuple(f"{key}-run{i}" for i in range(samples))
+    if source != "window" and evidence is None:
+        ev = ()
+    return KpiReading("t", "p", 6, key, version, value, samples, ev, source, as_of)
 
 
 def _reads(ci: float | None = 95.0, samples: int = 5) -> dict[str, KpiReading]:
     return {
-        "ci_pass_rate": KpiReading("ci_pass_rate", ci, samples, ("run1",)),
-        "ci_duration": KpiReading("ci_duration", 8.0, 5),
-        "rework_rate": KpiReading("rework_rate", 10.0, 2),
+        "ci_pass_rate": _rd("ci_pass_rate", ci, samples),
+        "ci_duration": _rd("ci_duration", 8.0, 5),
+        "rework_rate": _rd("rework_rate", 10.0, 2),
     }
 
 
@@ -264,6 +291,10 @@ def _snap(
     defs: list[KpiDefinition] | None = None,
     reconstructed: bool = True,
 ) -> KpiSnapshot:
+    bound = {
+        k: replace(r, tenant_id=tenant, window_index=window)
+        for k, r in (reads if reads is not None else _reads()).items()
+    }
     return build_snapshot(
         tenant_id=tenant,
         project_id="p",
@@ -271,7 +302,7 @@ def _snap(
         cutoff_evidence=evidence,
         floor=FLOOR,
         definitions=defs if defs is not None else DEFS,
-        readings=reads if reads is not None else _reads(),
+        readings=bound,
         items=items if items is not None else _items(),
         reconstructed=reconstructed,
     )
@@ -331,10 +362,10 @@ def test_row_states_are_exclusive() -> None:
         KpiDefinition("z", "v1", 0.0, "down"),
     ]
     reads = {
-        "a": KpiReading("a", 5.0, 1),
-        "b": KpiReading("b", 5.0, 1),
-        "c": KpiReading("c", 5.0, 2),
-        "z": KpiReading("z", 0.0, 4),
+        "a": _rd("a", 5.0, 1),
+        "b": _rd("b", 5.0, 1),
+        "c": _rd("c", 5.0, 2),
+        "z": _rd("z", 0.0, 4),
     }
     s = _snap(reads, defs=defs)
     got = {r.key: r.state for r in s.kpis}
@@ -349,7 +380,7 @@ def test_row_states_are_exclusive() -> None:
 
 def test_owner_report_without_as_of_is_unknown() -> None:
     reads = _reads()
-    reads["rework_rate"] = KpiReading("rework_rate", 5.0, 1, source="owner_reported")
+    reads["rework_rate"] = _rd("rework_rate", 5.0, 1, source="owner_reported")
     assert _state(_snap(reads), "rework_rate") is KpiState.UNKNOWN
 
 
@@ -366,15 +397,19 @@ def test_unassigned_is_not_a_seat() -> None:
 # ---- responses -----------------------------------------------------------------------------
 
 
+PLAN = ProposedPlan("plan-r2", frozenset({"fix-flaky-suite"}), frozenset({"restore-ci"}))
+
+
 def _resp(s: KpiSnapshot, **kw: object) -> KpiResponse:
-    base = {
+    base: dict[str, object] = {
         "tenant_id": s.tenant_id,
         "project_id": s.project_id,
         "window_index": s.window_index,
         "snapshot_id": s.snapshot_id,
+        "plan_revision": PLAN.revision,
         "key": "ci_pass_rate",
         "definition_version": "v1",
-        "kind": "change",
+        "kind": ResponseKind.CHANGE,
         "target": "item:fix-flaky-suite",
     }
     base.update(kw)
@@ -383,31 +418,131 @@ def _resp(s: KpiSnapshot, **kw: object) -> KpiResponse:
 
 def test_plan_must_answer_every_missed_kpi_with_a_typed_response() -> None:
     s = _snap(_reads(70.0))
-    assert missing_responses(s, []) == ["ci_pass_rate"]
-    assert missing_responses(s, [_resp(s)]) == []
-    assert missing_responses(s, [_resp(s, target="yes")]) == ["ci_pass_rate"]
-    assert missing_responses(s, [_resp(s, kind="no_change", target="")]) == ["ci_pass_rate"]
-    ok = _resp(s, kind="no_change", target="", reason=NoChangeReason.OUTSIDE_CREW_CONTROL)
-    assert missing_responses(s, [ok]) == []
+    assert missing_responses(s, PLAN, []) == ["ci_pass_rate"]
+    assert missing_responses(s, PLAN, [_resp(s)]) == []
+    ok = _resp(
+        s, kind=ResponseKind.NO_CHANGE, target="", reason=NoChangeReason.OUTSIDE_CREW_CONTROL
+    )
+    assert missing_responses(s, PLAN, [ok]) == []
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"target": "yes"},
+        {"target": "item:does-not-exist"},
+        {"kind": "anything", "reason": "made_up"},
+        {"kind": ResponseKind.NO_CHANGE, "target": ""},
+        {"kind": ResponseKind.NO_CHANGE, "target": "", "reason": "made_up"},
+        {"plan_revision": "plan-r1"},
+        {"definition_version": "v0"},
+    ],
+)
+def test_invalid_responses_do_not_count(kw: dict[str, object]) -> None:
+    s = _snap(_reads(70.0))
+    assert missing_responses(s, PLAN, [_resp(s, **kw)]) == ["ci_pass_rate"]
 
 
 def test_evidence_response_only_for_unknown_kinds() -> None:
     missed = _snap(_reads(70.0))
-    assert missing_responses(
-        missed, [_resp(missed, kind="evidence", target="step:restore-ci")]
-    ) == ["ci_pass_rate"]
+    ev = {"kind": ResponseKind.EVIDENCE, "target": "step:restore-ci"}
+    assert missing_responses(missed, PLAN, [_resp(missed, **ev)]) == ["ci_pass_rate"]
     unknown = _snap(_reads(None, 0))
-    assert (
-        missing_responses(unknown, [_resp(unknown, kind="evidence", target="step:restore-ci")])
-        == []
+    assert missing_responses(unknown, PLAN, [_resp(unknown, **ev)]) == []
+
+
+def test_response_from_another_window_does_not_count() -> None:
+    w6 = _snap(_reads(70.0), window=6)
+    w7 = _snap(_reads(70.0), window=7)
+    assert missing_responses(w7, PLAN, [_resp(w6)]) == ["ci_pass_rate"]
+
+
+def test_floor_response_is_scoped_to_the_floor() -> None:
+    s = _snap(evidence="")
+    floor_resp = _resp(
+        s,
+        key="delivery_floor",
+        definition_version=floor_scope(s),
+        kind=ResponseKind.EVIDENCE,
+        target="step:restore-ci",
+    )
+    assert "delivery_floor" not in missing_responses(s, PLAN, [floor_resp])
+    assert "delivery_floor" in missing_responses(
+        s, PLAN, [replace(floor_resp, definition_version="")]
     )
 
 
-def test_response_from_another_window_or_version_does_not_count() -> None:
-    w6 = _snap(_reads(70.0), window=6)
-    w7 = _snap(_reads(70.0), window=7)
-    assert missing_responses(w7, [_resp(w6)]) == ["ci_pass_rate"]
-    assert missing_responses(w7, [_resp(w7, definition_version="v0")]) == ["ci_pass_rate"]
+# ---- bound readings, floor integrity, ownership history ------------------------------
+
+
+def test_reading_for_another_window_or_tenant_is_unknown() -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=7,
+        cutoff_evidence="ev",
+        floor=FLOOR,
+        definitions=DEFS,
+        readings=_reads(),  # bound to window 6
+        items=_items(),
+    )
+    assert {r.state for r in s.kpis} == {KpiState.UNKNOWN}
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        _rd("ci_pass_rate", 95.0, 3, source="rolling"),
+        _rd("ci_pass_rate", 95.0, 3, source="owner_reported", as_of="not-a-time"),
+        _rd("ci_pass_rate", 95.0, 3, evidence=("run1", "run1", "run1")),
+        _rd("ci_pass_rate", 95.0, 3, version="v0"),
+    ],
+)
+def test_unbound_or_unprovable_readings_are_unknown(reading: KpiReading) -> None:
+    assert _state(_snap({"ci_pass_rate": reading}), "ci_pass_rate") is KpiState.UNKNOWN
+
+
+def test_owner_reported_with_utc_as_of_is_judged() -> None:
+    r = _rd("ci_pass_rate", 95.0, 3, source="owner_reported", as_of="2027-01-02T08:00:00Z")
+    assert _state(_snap({"ci_pass_rate": r}), "ci_pass_rate") is KpiState.MET
+
+
+@pytest.mark.parametrize(
+    "floor",
+    [
+        FloorResult("crew_ready", 0, 0, 0, 2, "met"),
+        FloorResult("crew_ready", 2, 0, 0, 2, "met"),  # ids missing
+        FloorResult("crew_ready", 2, 0, 0, 2, "below_floor", ready_prs=("a", "b")),
+        FloorResult("merged", 0, 0, 0, 2, "waived"),  # no reason
+    ],
+)
+def test_contradictory_floor_is_unknown(floor: FloorResult) -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff_evidence="ev",
+        floor=floor,
+        definitions=[],
+        readings={},
+        items=[],
+    )
+    assert s.floor.verdict == "unknown"
+
+
+def test_unverified_snapshot_is_not_authoritative() -> None:
+    assert _snap().authoritative and not _snap(evidence="").authoritative
+
+
+def test_ownership_history_is_in_the_record_and_digest() -> None:
+    a = _snap(
+        items=[SnapshotItem("w3", "carried", "seat", "engineer@p#2", previous_seat="engineer@p#1")]
+    )
+    b = _snap(
+        items=[SnapshotItem("w3", "carried", "seat", "engineer@p#2", previous_seat="engineer@p#3")]
+    )
+    assert a.items[0].previous_seat == "engineer@p#1"
+    assert a.snapshot_id != b.snapshot_id
 
 
 # ---- repeat carriers ---------------------------------------------------------------------
@@ -429,6 +564,14 @@ def test_owner_held_repeat_is_flagged_as_owner_held() -> None:
     hist = [_snap(window=w, items=_items(blockers=("owner_hold",))) for w in (5, 6)]
     (rc,) = repeat_carriers("t", "p", hist)
     assert rc.owner_held
+
+
+def test_conflicting_snapshots_for_one_window_are_left_out() -> None:
+    w5a = _snap(window=5)
+    w5b = _snap(window=5, items=_items(blockers=("ci_failure",)))
+    w6 = _snap(window=6)
+    assert repeat_carriers("t", "p", [w5a, w5b, w6]) == []
+    assert repeat_carriers("t", "p", [w6, w5b, w5a]) == []
 
 
 def test_unverified_windows_do_not_count() -> None:
