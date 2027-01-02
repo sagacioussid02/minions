@@ -51,6 +51,11 @@ when only he can decide.**
   repairs of a stuck pipeline.
 - `questions/`, `owner_answer_*` (owner-answer-receipts, question-overlays):
   the owner's answers and their bindings.
+- The knowledge layer (company-knowledge, K-1 to K-5): versioned project
+  baselines and facts, frozen retros and scoped lessons. It records what the
+  crew knows about the code and past sprints; it does not watch live health
+  or act. This change reads its baseline for project facts and writes lessons
+  through its lesson path instead of building parallel ones.
 - `learning/`, `lessons/`: lessons recorded after the fact.
 - The merge gate (`autonomy/gates.py`), the fix-loop cap and the PR review
   loop, which each decide alone per PR.
@@ -94,8 +99,9 @@ One loop per project, run by the team, with four parts:
 4. **Fix on the go, or one ready offer.** A step whose every operation an
    existing permit covers goes through the normal path: an issue in the work
    queue, a PR through preflight, review and the merge gate. Operations with
-   no permit today (closing PRs, updating branches, opening draft PRs) are
-   owner-needed and prepared privately, not written to GitHub to ask. A step that needs the owner becomes **one**
+   no authorized consumer today (closing PRs, updating branches, opening
+   draft PRs) are prepared privately for the owner to do directly; his yes
+   does not create an executor. A step that needs the owner becomes **one**
    offer per concern, with the work already prepared and his answer as a
    typed option ("Main fails its checks and two open PRs duplicate a third.
    Fix main and close them?"). On his yes the prepared work proceeds through
