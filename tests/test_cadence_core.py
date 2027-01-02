@@ -15,6 +15,7 @@ import pytest
 
 from minions.cadence import (
     CarryState,
+    CutoffReceipt,
     Disposition,
     FloorResult,
     HandoffProof,
@@ -33,6 +34,7 @@ from minions.cadence import (
     SnapshotItem,
     build_snapshot,
     decide_start,
+    definition_conflicts,
     first_window,
     floor_scope,
     may_handoff,
@@ -251,20 +253,48 @@ FLOOR = FloorResult(
 )
 
 
+def _cut(
+    tenant: str = "t",
+    window: int = 6,
+    *,
+    cutoff_at: datetime = CUTOFF,
+    watermark: str = "wm-1",
+    evidence: tuple[str, ...] = ("ev-1",),
+) -> CutoffReceipt:
+    return CutoffReceipt(
+        tenant, "p", window, CUTOFF - timedelta(days=7), CUTOFF, cutoff_at, watermark, evidence
+    )
+
+
+CUT = _cut()
+
+
 def _rd(
     key: str,
     value: float | None,
     samples: int,
     *,
     version: str = "v1",
-    source: str = "window",
+    source: str = "computed",
     as_of: str = "",
     evidence: tuple[str, ...] | None = None,
+    producer: str = "",
 ) -> KpiReading:
     ev = evidence if evidence is not None else tuple(f"{key}-run{i}" for i in range(samples))
-    if source != "window" and evidence is None:
-        ev = ()
-    return KpiReading("t", "p", 6, "ev-1", key, version, value, samples, ev, source, as_of)
+    return KpiReading(
+        "t",
+        "p",
+        6,
+        CUT.receipt_id,
+        key,
+        version,
+        value,
+        samples,
+        ev,
+        source,
+        as_of,
+        producer=producer,
+    )
 
 
 def _reads(ci: float | None = 95.0, samples: int = 5) -> dict[str, KpiReading]:
@@ -295,20 +325,20 @@ def _snap(
     defs: list[KpiDefinition] | None = None,
     reconstructed: bool = True,
 ) -> KpiSnapshot:
+    cut = _cut(tenant, window, evidence=(evidence,) if evidence else ())
     bound = {
-        k: replace(r, tenant_id=tenant, window_index=window, cutoff_evidence=evidence)
+        k: replace(r, tenant_id=tenant, window_index=window, cutoff_receipt=cut.receipt_id)
         for k, r in (reads if reads is not None else _reads()).items()
     }
     return build_snapshot(
         tenant_id=tenant,
         project_id="p",
         window_index=window,
-        cutoff_evidence=evidence,
+        cutoff=cut,
         floor=FLOOR,
         definitions=defs if defs is not None else DEFS,
         readings=bound,
         items=items if items is not None else _items(),
-        cutoff_at=CUTOFF,
         reconstructed=reconstructed,
     )
 
@@ -420,7 +450,7 @@ def _resp(s: KpiSnapshot, **kw: object) -> KpiResponse:
         "snapshot_id": s.snapshot_id,
         "plan_revision": PLAN.revision,
         "key": "ci_pass_rate",
-        "definition_version": "v1",
+        "definition_digest": DEFS[0].digest,
         "kind": ResponseKind.CHANGE,
         "target": "item:fix-flaky-suite",
     }
@@ -447,7 +477,7 @@ def test_plan_must_answer_every_missed_kpi_with_a_typed_response() -> None:
         {"kind": ResponseKind.NO_CHANGE, "target": ""},
         {"kind": ResponseKind.NO_CHANGE, "target": "", "reason": "made_up"},
         {"plan_revision": "plan-r1"},
-        {"definition_version": "v0"},
+        {"definition_digest": "v1"},
     ],
 )
 def test_invalid_responses_do_not_count(kw: dict[str, object]) -> None:
@@ -474,13 +504,13 @@ def test_floor_response_is_scoped_to_the_floor() -> None:
     floor_resp = _resp(
         s,
         key="delivery_floor",
-        definition_version=floor_scope(s),
+        definition_digest=floor_scope(s),
         kind=ResponseKind.EVIDENCE,
         target="step:restore-ci",
     )
     assert "delivery_floor" not in missing_responses(s, PLAN, [floor_resp])
     assert "delivery_floor" in missing_responses(
-        s, PLAN, [replace(floor_resp, definition_version="")]
+        s, PLAN, [replace(floor_resp, definition_digest="")]
     )
 
 
@@ -492,12 +522,11 @@ def test_reading_for_another_window_or_tenant_is_unknown() -> None:
         tenant_id="t",
         project_id="p",
         window_index=7,
-        cutoff_evidence="ev",
+        cutoff=_cut(window=7),
         floor=FLOOR,
         definitions=DEFS,
         readings=_reads(),  # bound to window 6
         items=_items(),
-        cutoff_at=CUTOFF,
     )
     assert {r.state for r in s.kpis} == {KpiState.UNKNOWN}
 
@@ -515,9 +544,40 @@ def test_unbound_or_unprovable_readings_are_unknown(reading: KpiReading) -> None
     assert _state(_snap({"ci_pass_rate": reading}), "ci_pass_rate") is KpiState.UNKNOWN
 
 
-def test_owner_reported_with_utc_as_of_is_judged() -> None:
-    r = _rd("ci_pass_rate", 95.0, 3, source="owner_reported", as_of="2027-01-02T08:00:00Z")
-    assert _state(_snap({"ci_pass_rate": r}), "ci_pass_rate") is KpiState.MET
+OWNER_DEF = KpiDefinition("nps", "v1", 40.0, "up", "pts", 1, source="owner_reported")
+
+
+def _owner_rd(**kw: object) -> KpiReading:
+    base: dict[str, object] = {
+        "source": "owner_reported",
+        "as_of": "2027-01-02T08:00:00Z",
+        "evidence": ("report-17",),
+        "producer": "owner",
+    }
+    base.update(kw)
+    return _rd("nps", 55.0, 1, **base)  # type: ignore[arg-type]
+
+
+def test_owner_reported_kpi_with_receipt_in_window_is_judged() -> None:
+    s = _snap({"nps": _owner_rd()}, defs=[OWNER_DEF])
+    (row,) = s.kpis
+    assert row.state is KpiState.MET and row.producer == "owner" and row.evidence == ("report-17",)
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"),
+    [
+        ({"producer": ""}, "no_report_receipt"),
+        ({"evidence": (), "producer": "owner"}, "evidence_mismatch"),
+        ({"as_of": "2026-12-01T00:00:00Z"}, "as_of_outside_window"),
+        ({"as_of": "2027-01-02T09:00:01Z"}, "as_of_outside_window"),
+    ],
+)
+def test_owner_report_needs_producer_receipt_inside_window(
+    kw: dict[str, object], reason: str
+) -> None:
+    (row,) = _snap({"nps": _owner_rd(**kw)}, defs=[OWNER_DEF]).kpis
+    assert (row.state, row.reason) == (KpiState.UNKNOWN, reason)
 
 
 @pytest.mark.parametrize(
@@ -534,12 +594,11 @@ def test_contradictory_floor_is_unknown(floor: FloorResult) -> None:
         tenant_id="t",
         project_id="p",
         window_index=6,
-        cutoff_evidence="ev",
+        cutoff=_cut(window=6),
         floor=floor,
         definitions=[],
         readings={},
         items=[],
-        cutoff_at=CUTOFF,
     )
     assert s.floor.verdict == "unknown"
 
@@ -643,12 +702,11 @@ def test_floor_enums_are_closed(floor: FloorResult) -> None:
         tenant_id="t",
         project_id="p",
         window_index=6,
-        cutoff_evidence="ev",
+        cutoff=_cut(window=6),
         floor=floor,
         definitions=[],
         readings={},
         items=[],
-        cutoff_at=CUTOFF,
     )
     assert s.floor.verdict == "unknown"
 
@@ -656,7 +714,7 @@ def test_floor_enums_are_closed(floor: FloorResult) -> None:
 @pytest.mark.parametrize(
     "reading",
     [
-        replace(_rd("ci_pass_rate", 95.0, 3), cutoff_evidence="ev-other"),
+        replace(_rd("ci_pass_rate", 95.0, 3), cutoff_receipt="ev-other"),
         _rd("ci_pass_rate", 95.0, 3, evidence=("", " ", "  ")),
         _rd("ci_pass_rate", 95.0, 3, source="owner_reported", as_of="2040-01-01T00:00:00Z"),
     ],
@@ -666,12 +724,11 @@ def test_reading_must_match_cutoff_and_have_real_samples(reading: KpiReading) ->
         tenant_id="t",
         project_id="p",
         window_index=6,
-        cutoff_evidence="ev-1",
+        cutoff=_cut(window=6),
         floor=FLOOR,
         definitions=DEFS,
         readings={"ci_pass_rate": reading},
         items=_items(),
-        cutoff_at=CUTOFF,
     )
     assert _state(s, "ci_pass_rate") is KpiState.UNKNOWN
 
@@ -693,3 +750,141 @@ def test_unknown_claim_state_is_a_conflict() -> None:
 def test_seat_without_assignment_receipt_is_unknown_ownership() -> None:
     s = _snap(items=[SnapshotItem("w1", "carried", "seat", "engineer@p#9")])
     assert s.seats == () and dict(s.unowned) == {"unknown": 1}
+
+
+# ---- r4: one frozen evidence contract (cutoff receipt + whole definition) ------------
+
+
+def test_moved_cutoff_is_a_different_receipt_and_never_the_same_proof() -> None:
+    later = _cut(cutoff_at=CUTOFF + timedelta(hours=1))
+    assert later.receipt_id != CUT.receipt_id
+    base = _snap()
+    moved = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff=later,
+        floor=FLOOR,
+        definitions=DEFS,
+        readings=_reads(),  # bound to the original receipt
+        items=_items(),
+    )
+    assert moved.snapshot_id != base.snapshot_id
+    assert {r.reason for r in moved.kpis} == {"reading_out_of_scope"}
+    assert moved.cutoff.cutoff_at == CUTOFF + timedelta(hours=1)
+
+
+@pytest.mark.parametrize("kw", [{"watermark": "wm-2"}, {"evidence": ("ev-1", "ev-2")}])
+def test_watermark_and_evidence_are_in_the_receipt(kw: dict[str, object]) -> None:
+    assert _cut(**kw).receipt_id != CUT.receipt_id  # type: ignore[arg-type]
+
+
+def test_cutoff_evidence_is_canonical_and_scoped() -> None:
+    assert _cut(evidence=("b", "a", "a")).evidence_ids == ("a", "b")
+    assert _cut(evidence=("a",)).evidence_digest != _cut("other", evidence=("a",)).evidence_digest
+    with pytest.raises(ValueError):
+        _cut(evidence=("a", " "))
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (CUTOFF, CUTOFF, CUTOFF),  # empty window
+        (CUTOFF - timedelta(days=7), CUTOFF, CUTOFF - timedelta(hours=1)),  # cutoff before end
+        (
+            datetime(2026, 12, 26, 9, 0),  # naive
+            CUTOFF,
+            CUTOFF,
+        ),
+    ],
+)
+def test_cutoff_bounds_are_validated(bounds: tuple[datetime, datetime, datetime]) -> None:
+    with pytest.raises(ValueError):
+        CutoffReceipt("t", "p", 6, *bounds, "wm")
+
+
+def test_receipt_for_another_window_is_refused() -> None:
+    with pytest.raises(ValueError):
+        build_snapshot(
+            tenant_id="t",
+            project_id="p",
+            window_index=7,
+            cutoff=CUT,
+            floor=FLOOR,
+            definitions=DEFS,
+            readings={},
+            items=[],
+        )
+
+
+@pytest.mark.parametrize("kw", [{"watermark": ""}, {"evidence": ()}])
+def test_incomplete_receipt_is_unverified(kw: dict[str, object]) -> None:
+    s = build_snapshot(
+        tenant_id="t",
+        project_id="p",
+        window_index=6,
+        cutoff=_cut(**kw),  # type: ignore[arg-type]
+        floor=FLOOR,
+        definitions=DEFS,
+        readings={},
+        items=[],
+    )
+    assert not s.verified and {r.state for r in s.kpis} == {KpiState.UNVERIFIED}
+
+
+def test_owner_report_against_a_computed_definition_is_unknown() -> None:
+    reads = _reads()
+    reads["ci_pass_rate"] = _rd(
+        "ci_pass_rate",
+        100.0,
+        3,
+        source="owner_reported",
+        as_of="2027-01-02T08:00:00Z",
+        producer="owner",
+    )
+    row = next(r for r in _snap(reads).kpis if r.key == "ci_pass_rate")
+    assert (row.state, row.reason) == (KpiState.UNKNOWN, "source_mismatch")
+
+
+def test_reading_for_another_repo_scope_is_unknown() -> None:
+    d = KpiDefinition("ci_pass_rate", "v1", 90.0, "up", "%", 3, scope="repo:a")
+    r = replace(_rd("ci_pass_rate", 95.0, 3), scope="repo:b")
+    (row,) = _snap({"ci_pass_rate": r}, defs=[d]).kpis
+    assert (row.state, row.reason, row.scope) == (KpiState.UNKNOWN, "scope_mismatch", "repo:a")
+    (ok,) = _snap({"ci_pass_rate": replace(r, scope="repo:a")}, defs=[d]).kpis
+    assert ok.state is KpiState.MET
+
+
+@pytest.mark.parametrize("kw", [{"source": "rolling"}, {"scope": "repo:"}, {"scope": "team"}])
+def test_invalid_definition_source_or_scope_is_unknown(kw: dict[str, object]) -> None:
+    d = replace(DEFS[0], **kw)  # type: ignore[arg-type]
+    (row,) = _snap(defs=[d]).kpis
+    assert row.state is KpiState.UNKNOWN and row.reason.startswith("bad_")
+
+
+def test_changed_unit_or_minimum_under_one_version_changes_the_snapshot() -> None:
+    changed = [replace(DEFS[0], unit="seconds", min_samples=2), *DEFS[1:]]
+    a, b = _snap(), _snap(defs=changed)
+    assert a.snapshot_id != b.snapshot_id
+    ra = next(r for r in a.kpis if r.key == "ci_pass_rate")
+    rb = next(r for r in b.kpis if r.key == "ci_pass_rate")
+    assert ra.definition_digest != rb.definition_digest and rb.definition == changed[0]
+    later = _snap(window=7, defs=changed)
+    assert definition_conflicts("t", "p", [a, later]) == [("ci_pass_rate", "v1")]
+    assert definition_conflicts("t", "p", [a, _snap(window=7)]) == []
+
+
+def test_response_bound_to_an_old_definition_does_not_count() -> None:
+    s = _snap(_reads(70.0), defs=[replace(DEFS[0], unit="seconds"), *DEFS[1:]])
+    assert missing_responses(s, PLAN, [_resp(s)]) == ["ci_pass_rate"]  # DEFS[0] digest
+    row = next(r for r in s.kpis if r.key == "ci_pass_rate")
+    assert missing_responses(s, PLAN, [_resp(s, definition_digest=row.definition_digest)]) == []
+
+
+def test_every_row_says_why_it_has_its_state() -> None:
+    s = _snap(_reads(70.0))
+    assert {r.key: r.reason for r in s.kpis} == {
+        "ci_duration": "met",
+        "ci_pass_rate": "missed",
+        "rework_rate": "met",
+    }

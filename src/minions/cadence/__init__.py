@@ -16,6 +16,7 @@ from minions.cadence.carryover import (
     references_at_close,
 )
 from minions.cadence.snapshot import (
+    CutoffReceipt,
     FloorResult,
     KpiDefinition,
     KpiReading,
@@ -30,6 +31,7 @@ from minions.cadence.snapshot import (
     SeatRow,
     SnapshotItem,
     build_snapshot,
+    definition_conflicts,
     floor_scope,
     missing_responses,
     needs_response,
@@ -54,6 +56,7 @@ __all__ = [
     "CarryState",
     "CloseRefs",
     "Disposition",
+    "CutoffReceipt",
     "FloorResult",
     "HandoffProof",
     "KpiDefinition",
@@ -76,6 +79,7 @@ __all__ = [
     "WindowKey",
     "WindowReceipt",
     "build_snapshot",
+    "definition_conflicts",
     "decide_start",
     "first_window",
     "floor_scope",
