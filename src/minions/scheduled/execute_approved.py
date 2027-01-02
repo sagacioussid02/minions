@@ -363,6 +363,226 @@ def _bump_machinery_attempts(
     return 1
 
 
+def _guardrail_plan_fingerprint(decision: Decision) -> str:
+    """Content key for the plan a guardrail question is asked about.
+
+    Stamped on the question at filing (``filed_snapshot``) and recomputed on
+    later blocked passes. One half of the incident key (see
+    :func:`_guardrail_incident_key`): it covers exactly the plan's content —
+    summary, plan text and the structured plan — so a materially changed
+    plan is a different incident, never the same one under a new title.
+    """
+    import hashlib
+    import json
+
+    plan = {
+        "summary": decision.summary,
+        "diff_or_plan": decision.diff_or_plan,
+        "structured_plan": (
+            decision.structured_plan.model_dump(mode="json")
+            if decision.structured_plan is not None
+            else None
+        ),
+    }
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+# The diagnostic's field labels (#833 r6). blocked_diagnostic joins its
+# fields with "; ", but a field's VALUE can contain "; " too — a claim
+# failure's reason embeds the formatted claims, which are themselves
+# "; "-joined. Splitting on the bare separator and keeping the first
+# "reason:" fragment therefore cut such a reason at its first embedded
+# "; ", and two DIFFERENT claim failures whose reasons agree up to that
+# point collapsed into one incident (the second block was never asked
+# about). Fields are split only where "; " is followed by a known label.
+_DIAGNOSTIC_FIELD_LABELS = (
+    "rejected paths",
+    "preflight step",
+    "preflight command",
+    "preflight output",
+    "public-API violations",
+    "project",
+    "decision",
+    "task",
+    "reason",
+    "claims",
+    "preflight",
+)
+
+
+def _diagnostic_fields(diagnostic: str) -> dict[str, str]:
+    """Parse a blocked-run diagnostic into its labelled fields (#833 r6).
+
+    Splits only at ``"; "`` boundaries that start a known field, so a
+    value containing ``"; "`` (an embedded claim list, joined API
+    violations) stays whole inside its own field.
+    """
+    import re
+
+    boundary = re.compile(
+        r";\s+(?=(?:" + "|".join(re.escape(label) for label in _DIAGNOSTIC_FIELD_LABELS) + r"):)"
+    )
+    fields: dict[str, str] = {}
+    for part in boundary.split(diagnostic):
+        for label in _DIAGNOSTIC_FIELD_LABELS:
+            prefix = f"{label}:"
+            if part.startswith(prefix):
+                fields.setdefault(label, part[len(prefix) :].strip())
+                break
+    return fields
+
+
+def _stable_cause_text(text: str) -> str:
+    """A block cause with its per-run noise removed (#833 r6).
+
+    A preflight skip reason embeds the gate's raw output after a
+    ``Gate output:`` marker, and the output carries timings that change
+    on every pass (``1 failed, 3 passed in 0.10s``) — keying on the raw
+    reason made every pass a brand-new incident, so the follow-up bound
+    never bit and the owner was re-asked forever. The raw output is not
+    identity: the cause is what failed (the step, the command, the
+    verdict line before the marker), so the text is cut at the marker
+    and any remaining durations and timestamps are normalized away.
+    Distinct failures keep distinct text — a different failing step, a
+    different missing claim — and key differently. The output after the
+    marker is not discarded wholesale, though: the failing tests it
+    names ARE identity, drawn out separately by
+    :func:`_failing_test_ids` (#833 r7).
+    """
+    import re
+
+    text = text.split("Gate output:", 1)[0]
+    text = re.sub(
+        r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b",
+        "<time>",
+        text,
+    )
+    text = re.sub(
+        r"\b\d+(?:\.\d+)?\s*(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|s)\b",
+        "<duration>",
+        text,
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _failing_test_ids(*outputs: str | None) -> list[str]:
+    """The failing tests a gate's output names, as stable identities (#833 r7).
+
+    Cutting the cause text at ``Gate output:`` (r6) threw the output
+    away entirely, so two blocks from the same step and command whose
+    output named DIFFERENT failing tests — ``FAILED
+    tests/test_a.py::test_alpha`` vs ``FAILED
+    tests/test_b.py::test_beta`` — collapsed into one incident, and an
+    answered incident suppressed a materially changed failure. The
+    gate's short summary names each failed or errored test as
+    ``FAILED <node id> - <one-line summary>`` / ``ERROR <node id> -
+    ...``: the verdict and the node id are the identity, the summary
+    after them (assertion text, timings) is per-run noise. Sorted and
+    de-duplicated, so the order the summary lists the failures in, a
+    repeated line, and the run's timings cannot mint a new incident —
+    while a different failing test, or a second one joining the first,
+    keys differently. Output with no such lines (an unavailable capture,
+    a non-test gate) yields nothing, and the caller falls back to the
+    step and command.
+    """
+    import re
+
+    found: set[str] = set()
+    for output in outputs:
+        if not output:
+            continue
+        for line in output.splitlines():
+            match = re.match(r"(FAILED|ERROR)\s+(.+)", line.strip())
+            if match:
+                node_id = match.group(2).split(" - ", 1)[0].strip()
+                if node_id:
+                    found.add(f"{match.group(1)} {node_id}")
+    return sorted(found)
+
+
+def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
+    """Stable key for WHAT stopped the run — the incident's other half.
+
+    The cause is the run's stated reason plus the rejected paths it was
+    stopped on, read from the diagnostic's labelled fields (see
+    :func:`_diagnostic_fields`) and normalized by
+    :func:`_stable_cause_text`. A different protected path, a different
+    failing step, or a different failed claim is a different block and
+    keys differently; the same block re-checked an hour later — gate
+    timings and all — keys the same (#833 r6: the r5 key split the
+    reason at its first embedded ``"; "``, collapsing distinct claim
+    failures into one incident, and keyed on raw gate output, so
+    timing variance minted a new incident every pass).
+
+    A preflight block also keys on WHAT the gate failed (#833 r7): the
+    failing-test identities named in the gate output — carried by the
+    diagnostic's ``preflight output`` field and by the reason's own
+    ``Gate output:`` section — extracted by :func:`_failing_test_ids`.
+    When the output names no failing test (evidence unavailable, or a
+    gate with no test summary), the fallback is explicit: the
+    diagnostic's preflight step and command stand as their own segment
+    (with no diagnostic, the stabilized reason already names them).
+    """
+    import hashlib
+    import re
+
+    fields = _diagnostic_fields(diagnostic) if diagnostic else {}
+    effective_reason = fields.get("reason") or reason
+    segments = [f"reason: {_stable_cause_text(effective_reason)}"]
+    gate_output = effective_reason.split("Gate output:", 1)
+    test_ids = _failing_test_ids(
+        fields.get("preflight output"),
+        gate_output[1] if len(gate_output) > 1 else None,
+    )
+    if test_ids:
+        segments.append("failing tests: " + ", ".join(test_ids))
+    else:
+        step = fields.get("preflight step")
+        command = fields.get("preflight command")
+        if step or command:
+            segments.append(
+                "preflight: "
+                + " / ".join(
+                    part
+                    for part in (
+                        re.sub(r"\s+", " ", step).strip() if step else "",
+                        re.sub(r"\s+", " ", command).strip() if command else "",
+                    )
+                    if part
+                )
+            )
+    rejected = fields.get("rejected paths")
+    if rejected:
+        segments.append(f"rejected paths: {re.sub(r'\s+', ' ', rejected).strip()}")
+    joined = "\n".join(segments)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _guardrail_incident_key(
+    decision: Decision, fingerprint: str, cause_key: str, task: Task | None = None
+) -> str:
+    """One guardrail incident = this decision + this plan revision + this
+    block cause. Stamped on the question at filing; every later filing
+    decision for the decision is made per incident, never per decision
+    alone (#833 r2).
+
+    When the blocked work has a task, the task's own durable identity is
+    part of the key (#833 r3): two different tasks in one decision stopped
+    by the same guardrail for the same stated reason are two incidents —
+    keying on the cause alone let task A's answers silently suppress task
+    B's first question. The task RECORD id is used, never a run id (runs
+    are transient; the task is the order). With no task there is no task
+    identity to key on, and the key keeps its legacy aggregate shape, so
+    stamps filed before task keying still match.
+    """
+    import hashlib
+
+    raw = f"{decision.id}|{fingerprint}|{cause_key}"
+    if task is not None:
+        raw += f"|task:{task.id}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _escalate_blocked_run(
     questions_store: QuestionStoreLike | None,
     decision: Decision,
@@ -378,6 +598,40 @@ def _escalate_blocked_run(
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
 
+    Filing is governed per INCIDENT — decision + plan revision + block cause
+    + the blocked task's identity when there is one (see
+    :func:`_guardrail_incident_key`) — under three rules (#833 r2):
+
+    - While any guardrail question for the decision is live, a blocked pass
+      adds its evidence to that question's context and files nothing. The
+      dedupe looks at every live status, not just ESCALATED: the question
+      sweep promotes a fresh question to ASKED within minutes, and a dedupe
+      that only sees ESCALATED goes blind at exactly that point — the
+      blocked decision then re-files hourly (the sidspace loop: 18 rows for
+      one decision). The context append is the store's atomic
+      ``append_context_if_live``: a whole-record save from the listed
+      snapshot could revert an owner answer (or a fresh snooze) that landed
+      in between, so there is deliberately no save fallback.
+    - An ANSWERED question suppresses only its own incident, and only
+      bounded: this filer never reads prose answers as a release (applying
+      answers is #779's work, not this one's), so after an answer the same
+      incident may be asked ONCE more as a follow-up if the block is still
+      there, and never again for that incident key. A different incident —
+      a materially changed plan, or a different block cause on the same
+      plan — is a new incident and is asked; an old answer never silences
+      a distinct scope.
+    - A question filed before incident stamps existed (legacy) is only a
+      one-time dedupe hint: it suppresses a pass whose evidence is exactly
+      the evidence already in its context (the production sidspace row).
+      A new diagnostic breaks the hint — a matching summary alone proves
+      neither an unchanged plan nor an owner resolution.
+
+    The read behind those rules is ONE coherent scoped read of the
+    decision's incident records, and the filing itself is conditional
+    (#833 r3): the store re-counts the incident atomically at insert and
+    files only when nothing was filed since the read, so the bound holds
+    even when an owner answer or a competing pass lands mid-flight.
+
     Delivery-floor D4: while a PO replan is still available for the blocked
     task (``replan_available``), no "Edit the plan so…" question is filed —
     the replan replaces the order instead of making the block the owner's
@@ -385,27 +639,64 @@ def _escalate_blocked_run(
     """
     if questions_store is None or replan_available:
         return
-    from minions.models.question import QuestionStatus
+    from minions.models.question import LIVE_STATUSES, QuestionStatus
     from minions.questions.ask import ask, blocks_decision
 
     try:
-        for q in questions_store.list_by_status(QuestionStatus.ESCALATED):
-            if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail":
-                # #423: the asked question is frozen once it exists (it is
-                # escalated to the owner on creation). A later blocked run
-                # may add context, but must not rewrite the question.
-                note = diagnostic or reason
-                if note and note not in (q.context or ""):
-                    q.context = (
-                        f"{q.context}\n\nAdditional blocked-run context: {note}"
-                        if q.context
-                        else f"Why it stopped: {note}"
-                    )
-                    questions_store.save(q)
-                return
-        title = f" ({task.title})" if task is not None else ""
-        questions_store.save(
-            ask(
+        # ONE coherent scoped read of every incident record for this
+        # decision (#833 r3). The old flow read the store once per status;
+        # a row that changed status between two reads — the owner answering
+        # the follow-up at exactly that moment — appeared in NEITHER list,
+        # the incident bound below undercounted, and a third question was
+        # minted. One read is one snapshot: every record appears exactly
+        # once (deduped by id), in the status it held at the read. Every
+        # status is in scope: the bound must see a follow-up that already
+        # ran its course (decided/dropped after owner silence), not just
+        # live and answered rows, or it would grant another follow-up each
+        # time one settles.
+        scoped_read = getattr(questions_store, "list_for_decision", None)
+        if scoped_read is not None:
+            incident_rows = scoped_read(decision.id, "engineer_guardrail")
+        else:
+            # A store without the scoped read: a single list_all is still
+            # one coherent snapshot, unlike the per-status reads.
+            incident_rows = [
+                q
+                for q in questions_store.list_all()
+                if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail"
+            ]
+        guardrail = list({q.id: q for q in incident_rows}.values())
+        note = diagnostic or reason
+        live = sorted(
+            (q for q in guardrail if q.status in LIVE_STATUSES),
+            key=lambda q: q.created_at,
+        )
+        if live:
+            q = live[0]
+            # #423: the asked question is frozen once it exists (it is
+            # escalated to the owner on creation). A later blocked run may
+            # add context, but must not rewrite the question — and the
+            # append must be atomic (see the docstring): if the row was
+            # answered or settled between the list and here, the append
+            # simply does not land and this pass files nothing either; the
+            # next pass re-reads and applies the answered rules below.
+            append = getattr(questions_store, "append_context_if_live", None)
+            if note and append is not None and note not in (q.context or ""):
+                append(
+                    q.id,
+                    note,
+                    related_decision_id=decision.id,
+                    asker_role="engineer_guardrail",
+                )
+            return
+        fingerprint = _guardrail_plan_fingerprint(decision)
+        incident = _guardrail_incident_key(
+            decision, fingerprint, _guardrail_cause_key(reason, diagnostic), task
+        )
+
+        def _file(*, follow_up: bool) -> None:
+            title = f" ({task.title})" if task is not None else ""
+            record = ask(
                 project=decision.project,
                 asker_role="engineer_guardrail",
                 asker_agent_id=f"engineer@{decision.project}",
@@ -427,8 +718,74 @@ def _escalate_blocked_run(
                 related_decision_id=decision.id,
                 escalate="a guardrail blocked the sprint's work",
                 authority="owner",
+                filed_snapshot={
+                    "plan_fingerprint": fingerprint,
+                    "incident_key": incident,
+                    "task_id": str(task.id) if task is not None else None,
+                    "follow_up": follow_up,
+                },
             )
-        )
+            # Conditional filing (#833 r3): the store re-counts the
+            # incident's filings atomically at insert time and files only
+            # when the count still equals what the coherent read above saw
+            # (``same_incident``, resolved at call time — both call sites
+            # run after it is computed). A competing filing that landed
+            # after the read refuses this one, so the incident's bound
+            # (one ask + one follow-up) holds under concurrency, not just
+            # in a single-threaded pass. Stores without the conditional
+            # write keep the plain save.
+            conditional = getattr(questions_store, "file_guardrail_question", None)
+            if conditional is not None:
+                conditional(record, incident_key=incident, expected_filed=len(same_incident))
+            else:
+                questions_store.save(record)
+
+        same_incident = [
+            q
+            for q in guardrail
+            if (q.filed_snapshot or {}).get("incident_key") == incident
+            # A copy the sweep withdrew as a duplicate of the standing row
+            # never asked anything itself; it does not spend the incident's
+            # follow-up.
+            and not (
+                q.status == QuestionStatus.WITHDRAWN
+                and "same question as" in (q.withdrawn_reason or "")
+            )
+        ]
+        if same_incident:
+            # This incident was already put to the owner. If it was answered
+            # and this is its first recurrence, ask once more as a follow-up
+            # (the answer's effect is #779's to apply; silence here would
+            # claim a resolution this filer cannot prove). If it closed any
+            # other way — decided, dropped, withdrawn, or the follow-up
+            # already ran — the incident has had its asks; the block itself
+            # stays recorded on the run and the task either way.
+            if len(same_incident) < 2 and any(
+                q.status == QuestionStatus.ANSWERED for q in same_incident
+            ):
+                _file(follow_up=True)
+            return
+        for q in guardrail:
+            if q.status != QuestionStatus.ANSWERED:
+                continue
+            stamp = q.filed_snapshot or {}
+            if stamp.get("incident_key"):
+                continue  # governed by the same-incident rules above
+            if stamp.get("plan_fingerprint") not in (None, fingerprint):
+                continue  # a stamped plan that has since changed: new incident
+            # Legacy row (filed before incident stamps): a one-time dedupe
+            # hint only. It covers this pass solely when the evidence is
+            # exactly what the owner already saw and answered — the summary
+            # still quoted in its text AND this pass's diagnostic already in
+            # its context. A different diagnostic is new evidence and asks.
+            if (
+                decision.summary
+                and decision.summary in q.question
+                and note
+                and note in (q.context or "")
+            ):
+                return
+        _file(follow_up=False)
     except Exception:  # noqa: BLE001 — the block is already recorded on the run
         return
 

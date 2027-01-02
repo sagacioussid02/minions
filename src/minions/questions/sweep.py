@@ -173,7 +173,7 @@ def _normalized(q: QuestionRecord) -> tuple[str, str, str, str]:
 
 def _moot_reason(
     q: QuestionRecord,
-    seen: dict[tuple[str, str, str, str], QuestionRecord],
+    seen: dict[tuple[str, str, str, str], list[QuestionRecord]],
     pr_state: PrState,
     decision_state: DecisionState,
 ) -> str | None:
@@ -188,8 +188,18 @@ def _moot_reason(
         status = decision_state(q.related_decision_id)
         if status in _ABANDONED:
             return f"Decision {status}"
-    first = seen.get(_normalized(q))
-    if first is not None:
+    # The identical-text check is a text normalization, but two questions
+    # the guardrail filer stamped as DIFFERENT incidents (#833 r3 — e.g.
+    # two tasks in one decision stopped on the same path, whose question
+    # text is built from the same decision summary) are not duplicates of
+    # each other, however alike their wording. Only a pair that is not
+    # proven distinct — either side unstamped, or the same incident —
+    # counts as the same question.
+    own_incident = (q.filed_snapshot or {}).get("incident_key")
+    for first in seen.get(_normalized(q), []):
+        first_incident = (first.filed_snapshot or {}).get("incident_key")
+        if own_incident and first_incident and own_incident != first_incident:
+            continue
         return f"same question as {str(first.id)[:8]}"
     return None
 
@@ -238,7 +248,7 @@ def run_question_sweep(
 
     for tenant_id, questions in sorted(by_tenant.items()):
         questions.sort(key=lambda q: (q.created_at, str(q.id)))
-        seen: dict[tuple[str, str, str, str], QuestionRecord] = {}
+        seen: dict[tuple[str, str, str, str], list[QuestionRecord]] = {}
         mail = _Mail()
         pending: list[tuple[QuestionRecord, Event]] = []  # saved after the email
 
@@ -254,7 +264,7 @@ def run_question_sweep(
                 _commit(q, "question_withdrawn", tenant_id, now, save, record, report)
                 report.withdrawn.append(str(q.id))
                 continue
-            seen.setdefault(_normalized(q), q)
+            seen.setdefault(_normalized(q), []).append(q)
 
             if pe_held(q):
                 if now >= q.created_at + clocks.decide_after:

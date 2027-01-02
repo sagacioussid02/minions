@@ -124,6 +124,110 @@ export function visible(qs: WaitingQuestion[], hidden: string[]): WaitingQuestio
   return qs.filter((q) => !h.has(q.id));
 }
 
+/**
+ * The put-aways that actually hide something (#833 r3): a locally hidden
+ * row never overrides a server row that has become due. If a question's
+ * deadline was shortened to now-or-past after it was put away, the server
+ * shows it again (the snapshot never hides a due row) — the local entry
+ * must not keep it off the card in the meantime.
+ */
+export function effectiveHidden(rows: WaitingQuestion[], hidden: string[], now: number): string[] {
+  if (hidden.length === 0) return hidden;
+  const due = new Set(
+    rows
+      .filter((q) => {
+        const at = q.decide_at ? Date.parse(q.decide_at) : Number.NaN;
+        return Number.isFinite(at) && at <= now;
+      })
+      .map((q) => q.id),
+  );
+  return due.size ? hidden.filter((id) => !due.has(id)) : hidden;
+}
+
+/**
+ * Whether the server's projected earliest snooze expiry has arrived, so
+ * the overlay must read again (#833 r3). A browser that holds no local
+ * put-away — a fresh one, or one where the snooze was stamped elsewhere —
+ * has no local expiry to notice; the projection in the counts is the only
+ * signal that a snoozed question is about to resurface.
+ */
+export function snoozeRefreshDue(counts: QuestionsWaiting | null | undefined, now: number): boolean {
+  if (!counts?.nextSnooze) return false;
+  const at = Date.parse(counts.nextSnooze);
+  return Number.isFinite(at) && at <= now;
+}
+
+/**
+ * How long from `now` until the projected earliest snooze expiry, as a
+ * timer delay for the overlay's re-read (#833 r3): null when nothing is
+ * snoozed (no timer to arm), 0 when it is already due.
+ */
+export function snoozeRefreshDelay(counts: QuestionsWaiting | null | undefined, now: number): number | null {
+  if (!counts?.nextSnooze) return null;
+  const at = Date.parse(counts.nextSnooze);
+  if (!Number.isFinite(at)) return null;
+  return Math.max(0, at - now);
+}
+
+/**
+ * The identity of the projected snooze expiry a wake timer is armed for
+ * (#833 r6): the expiry value itself, or null when nothing valid is
+ * projected. A browser whose clock runs ahead of the server's sees the
+ * same expiry as due in every snapshot it holds; arming is keyed by this
+ * value so that expiry gets exactly one wake — a DIFFERENT projected
+ * expiry (a new snooze, a moved deadline) is a different key and arms
+ * afresh.
+ */
+export function snoozeExpiryKey(counts: QuestionsWaiting | null | undefined): string | null {
+  if (!counts?.nextSnooze) return null;
+  return Number.isFinite(Date.parse(counts.nextSnooze)) ? counts.nextSnooze : null;
+}
+
+/**
+ * Whether any snooze is in force — the server projects a wake moment, or
+ * this browser holds a put-away of its own (#833 r4). While one is, a
+ * deadline shortened AFTER the last read is invisible in the counts
+ * already held: the projected wake moment still points at the old
+ * deadline, which may be a day away, and nothing the overlay holds can
+ * reveal the change. So for as long as the watch is active the overlay
+ * re-reads on focus and on its bounded interval, not only when something
+ * it knows expires. Each re-read starts a fresh generation, so a stale
+ * read's answer is dropped and reads never pile up in parallel.
+ */
+export function snoozeWatchActive(counts: QuestionsWaiting | null | undefined, localHidden: number): boolean {
+  return localHidden > 0 || counts?.nextSnooze != null;
+}
+
+/**
+ * Answer drafts, one per question (#833 r5). The overlay's automatic
+ * refresh (r4) can put a different question on the card while text sits
+ * unsubmitted, so a draft keyed to nothing would render under the new
+ * question and submit TO it — and an answer landing late would clear
+ * whatever text the card now holds. A draft therefore belongs to the
+ * exact question it was typed on: the row carries no revision, so the
+ * question id is the whole key. Only that question's card renders it,
+ * enables Answer for it, or clears it.
+ */
+export type AnswerDrafts = Record<string, string>;
+
+/** The draft belonging to one question; every other question's is "". */
+export function draftFor(drafts: AnswerDrafts, id: string): string {
+  return drafts[id] ?? "";
+}
+
+/** Record text against the question it was typed on, and no other. */
+export function withDraft(drafts: AnswerDrafts, id: string, text: string): AnswerDrafts {
+  return { ...drafts, [id]: text };
+}
+
+/** Drop one question's draft — its answer landed, or it was put away. */
+export function withoutDraft(drafts: AnswerDrafts, id: string): AnswerDrafts {
+  if (!(id in drafts)) return drafts;
+  const next = { ...drafts };
+  delete next[id];
+  return next;
+}
+
 import { byPriority, type QuestionsWaiting, type WaitingKind, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
