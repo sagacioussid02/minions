@@ -7095,9 +7095,7 @@ def resilience_observe(
             raise typer.Exit(1)
         with client:
             if client.repo.lower() != canonical.repo.lower():
-                typer.echo(
-                    "Cannot read: the client is not for the project's canonical repository."
-                )
+                typer.echo("Cannot read: the client is not for the project's canonical repository.")
                 raise typer.Exit(1)
             scope = Scope(tid, str(canonical.ref.project_id), canonical.repo)
             picture = load_picture(client, scope, now)
