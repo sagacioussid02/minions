@@ -1,13 +1,15 @@
 # Tasks
 
-Nothing starts until the owner approves. Owner decisions 1 and 2 are needed
-before D3 and D5 are built.
+Nothing starts until the owner approves. Dependencies first: the T4/#548
+dispatch guard and the #779 receipt consumer. Owner decisions 1 and 2
+default to deny.
 
-- [ ] 1 One stored window per sprint; jobs, floor, KPIs and HQ read it; detect and reschedule disagreeing jobs (D1)
-- [ ] 2 Terminal receipt releases planning at window end regardless of unfinished items (D2)
-- [ ] 3 Early draft at `window_end - lead`; boundary behaviour per owner decision 1; no timeout into a gap (D3)
-- [ ] 4 Wire T11 carry-over at the terminal visit; carried items in the next plan with keep/reshape/drop (D4)
-- [ ] 5 KPI judgment and retro at close for projects in scope; next plan records lessons applied (D5)
-- [ ] 6 Make the owner-answer episode live; four reply kinds within one tick; second reply when consumed (D6)
-- [ ] 7 Typed merge ruling from explicit merge answers through the normal path; draft marked ready within it (D7)
-- [ ] 8 Acceptance fixtures from the Jan 2 sample (D8)
+- [ ] 1 Logical windows: identity, frozen anchor and cadence version, start records, missed windows (T13), fenced start and close (D1)
+- [ ] 2 Terminal receipt at window end releases the next window; immutable KPI judgment (D2)
+- [ ] 3 Speculative draft with cutoff; atomic reconciliation and versioned delta; supersede on material change; proposal lifetime (D3)
+- [ ] 4 Partial start behind an explicit per-project owner setting with the per-item checks (D3b)
+- [ ] 5 Carry-over references after close, T11 once the target exists, fenced at dispatch via T4 (D4)
+- [ ] 6 Retro and KPI judgment into the next draft; K-5 applied only on cited and verified items (D5)
+- [ ] 7 Replies as receipt projections through the live #779 consumer and a durable outbox (D6)
+- [ ] 8 Typed merge and separately authorized ready; tighten the asked-head match (D7)
+- [ ] 9 Acceptance fixtures (D8)

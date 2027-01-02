@@ -56,13 +56,12 @@ only):
 1. **The sprint clock never waits.** Every sprint has one authoritative
    window, frozen at start and used by the close jobs, the floor, the KPIs
    and HQ alike. At window end the sprint closes, whatever is unfinished.
-2. **Plan ahead of the boundary.** The next plan is drafted before the
-   current window ends, so the owner has time to approve it and the next
-   sprint can start at the boundary. If it is not approved by then, the
-   sprint still starts with only the items the existing approval policy
-   already auto-approves (bugs, tech debt, docs within policy); the items
-   that need the owner wait inside the running sprint, visibly, instead of
-   holding the whole sprint back. *(Owner decision, see below.)*
+2. **Plan ahead of the boundary.** A speculative draft is written before
+   the current window ends, so the owner has time to approve it, and it is
+   reconciled with the final results at close; a material change needs a
+   fresh approval. If no plan is approved by the boundary, the window is
+   recorded as missed and waiting on the owner, unless the owner has turned
+   on a narrow partial start for the project. *(Owner decision 1.)*
 3. **Unfinished work carries over.** At close, each unfinished item is
    carried to the next sprint through the existing T11 transition, keeping
    its original sprint id, so the old sprint's KPIs record the miss honestly
@@ -77,13 +76,17 @@ only):
    when), *needs a choice* (a clarifying offer with typed options, quoting
    the answer), or *can't* (why, and what the owner can do). The answer
    binds to a typed consumer effect (owner-answer-receipts), never to prose.
-6. **Merge answers are carried out where allowed.** An explicit merge answer
-   on an exact PR head uses the typed merge ruling (clean-sprint-unblock
-   D-A) and the normal merge path when the project's consent permits; when
-   it does not, the reply says so and links the PR, marking it ready first
-   if it is a draft.
+6. **Merge answers are carried out where allowed.** A typed merge answer
+   bound to an exact PR and full head uses the typed merge ruling
+   (clean-sprint-unblock D-A) and the normal merge path when the project's
+   consent permits. Marking a draft ready is a separate, separately
+   authorized effect. When consent does not permit, nothing changes on the
+   PR and the reply says why and links it.
 
-## Owner decisions in this change
+Dependencies: the T4/#548 dispatch guard and the #779 receipt consumer are
+built first; this change uses them rather than re-implementing them.
+
+## Owner decisions in this change (both default to deny)
 
 1. **May an unapproved plan start with only policy-auto-approved items?**
    (What changes 2.) If no, the sprint boundary still waits for approval,

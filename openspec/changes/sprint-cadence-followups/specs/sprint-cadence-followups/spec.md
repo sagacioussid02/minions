@@ -1,78 +1,122 @@
 ## ADDED Requirements
 
-### Requirement: One authoritative sprint window
-Each sprint SHALL have one window computed at its start from the start time and the project's effective planning cadence, stored on the sprint record, and read by the close jobs, the floor, the KPI judgment and HQ. A scheduled job that disagrees with the stored window SHALL be rescheduled to it.
+### Requirement: A logical sprint clock
+Sprint windows SHALL be logical UTC intervals keyed by tenant, project and window index, with the anchor and cadence version frozen at the first start; a cadence change SHALL apply from the next window only. Each window SHALL have exactly one start record with its scheduled and actual start. A window that passes with no startable plan SHALL be recorded as missed with its reason and SHALL burn no sprint number. Start and close SHALL take one fenced claim per window; a late or disagreeing job SHALL be refused and recorded, and a stored window SHALL NOT be rewritten.
 
-#### Scenario: Frozen window disagrees with the close jobs
-- **WHEN** a sprint's stored window is one hour but its close jobs follow a weekly cadence
-- **THEN** the disagreement is recorded and the jobs follow the stored window
+#### Scenario: Frozen payload disagrees with the window
+- **WHEN** a job scheduled from a one-hour frozen payload tries to close a window whose stored cadence is weekly
+- **THEN** the fence refuses it, the disagreement is recorded, and the stored window is unchanged
+
+#### Scenario: Outage over two windows
+- **WHEN** the scheduler is down across two window boundaries
+- **THEN** two missed windows are recorded with reason outage, and no sprint is extended
+
+#### Scenario: Late start
+- **WHEN** the start visit runs two hours after the boundary
+- **THEN** the start record keeps the scheduled start, records the actual start and the delay, and backdates nothing
+
+#### Scenario: Waiting on the owner
+- **WHEN** a boundary passes with no approved plan and partial start is off
+- **THEN** the window is recorded as missed, waiting on the owner, not as on time
 
 ### Requirement: Sprints close on time
-A sprint SHALL close at its window end whether or not its items finished, and its terminal close receipt SHALL release planning. Inside the window the existing in-flight rule SHALL stand.
+A sprint SHALL close at its window end whether or not its items finished, under the window's fenced claim, and its terminal receipt SHALL release the next window. The closed window's KPI judgment SHALL be immutable; later merges SHALL only append fulfillment records.
 
 #### Scenario: Unfinished work at window end
 - **WHEN** a sprint reaches window end with two items unfinished
-- **THEN** it closes on time, its KPIs record the two items as missed, and planning is released
+- **THEN** it closes on time, its KPIs record the two items as missed, and the next window is released
 
-### Requirement: Plan ahead of the boundary
-The next plan SHALL be drafted at a lead time before the current window ends and asked of the owner then. At the boundary, an approved plan SHALL start the next sprint. An unapproved plan SHALL follow the owner's recorded decision: either the sprint starts with only policy-auto-approved items and the rest wait inside it, or the boundary waits, labelled as waiting on the owner. A proposal SHALL NOT time out into a period with no sprint.
+### Requirement: Speculative draft reconciled at close
+The next plan SHALL be drafted at a lead time before the window ends as an immutable speculative revision with a cutoff. At the terminal close, one atomic reconciliation over the final KPI judgment, retro and carried items SHALL produce a versioned delta. An unchanged draft's approved orders MAY start; a material change SHALL supersede the draft with a new revision that needs its own approval, and an approval of a superseded revision SHALL authorize nothing. A lesson SHALL count as applied only when a plan item cites it and its outcome is verified. An unapproved proposal SHALL be withdrawn at its window's end and re-drafted on fresh evidence.
 
-#### Scenario: Approved before the boundary
-- **WHEN** the owner approves the early draft before the window ends
-- **THEN** the next sprint starts at the boundary
+#### Scenario: Approved draft, then a material miss
+- **WHEN** the owner approves the draft and the closing sprint then misses a KPI that changes scope
+- **THEN** reconciliation supersedes the draft and asks for approval of the new revision; the old approval authorizes nothing
 
-#### Scenario: Not approved, partial start allowed
-- **WHEN** the plan is unapproved at the boundary and the owner has allowed partial starts
-- **THEN** the sprint starts with the policy-auto-approved items, and the other items wait inside it for their own approval
+#### Scenario: Approved draft, no material change
+- **WHEN** reconciliation finds no material change
+- **THEN** the approved orders start at the boundary and the retro is linked to the new window
 
-#### Scenario: Not approved, partial start not allowed
-- **WHEN** the plan is unapproved at the boundary and the owner has not allowed partial starts
-- **THEN** the boundary waits, labelled waiting on the owner, and the proposal stays pending instead of timing out
+#### Scenario: Late or failed retro
+- **WHEN** the retro is written after reconciliation, or fails
+- **THEN** a late retro is linked as a record for the following plan, and a failed one is recorded as failed and never presented as written
 
-### Requirement: Unfinished work carries over
-At close, each unfinished item SHALL be carried to the next sprint through the lifecycle's carry-over transition, keeping its original sprint id. The closing sprint SHALL count it as missed, and the next plan SHALL list it as carried over and keep, reshape or drop it with a reason.
+#### Scenario: Prompt inclusion is not application
+- **WHEN** a lesson appears in the plan prompt but no plan item cites it
+- **THEN** it is recorded as presented, not applied
 
-#### Scenario: Carried item in the next plan
-- **WHEN** an item is carried from Sprint 6 to Sprint 7
-- **THEN** Sprint 6's KPIs count it as missed, and Sprint 7's plan lists it as carried from Sprint 6 with a decision and reason
+### Requirement: Partial start only by explicit owner decision
+Partial start SHALL be off unless the owner turns it on for the project, and SHALL NOT be implied by issue-filing or sprint-plan permits. When on, an item SHALL start only if its class is auto-approvable and not never-auto-approve, it has no dependency on an unapproved item, its scope and risk are within the floor, budget and caps are proven and consent is in force, and it SHALL pass admission at the effect. Missing settings or unknown evidence SHALL mean no effect; zero eligible items SHALL mean a missed window.
 
-#### Scenario: Carried twice
-- **WHEN** the same item is carried a second time
-- **THEN** it is raised to the team as a repeat
+#### Scenario: Setting off
+- **WHEN** a mixed feature and bug plan is unapproved at the boundary and partial start is off
+- **THEN** nothing starts and the window is missed, waiting on the owner
 
-### Requirement: The next plan learns from the last sprint
-The close SHALL write the sprint's KPI judgment and a retro for every project in scope, through the knowledge layer's retro and lesson path, and the next plan SHALL read them and record, per presented lesson, whether it was applied or why not.
+#### Scenario: Dependency on a feature
+- **WHEN** partial start is on and a bug item depends on an unapproved feature item
+- **THEN** the bug item does not start
 
-#### Scenario: Lesson applied
-- **WHEN** the last retro says reviews were slow because CI was missing
-- **THEN** the next plan either includes adding CI or records why not
+#### Scenario: Consent expires mid-window
+- **WHEN** a partially started item's consent expires
+- **THEN** it stops at its next effect and nothing new starts under it
 
-### Requirement: Every owner answer is followed up
-Each owner answer SHALL bind to a typed consumer effect and SHALL receive a reply on the same question within one scheduler tick saying done (with what and a link), queued (which plan or step and when), needs a choice (a clarifying offer with typed options quoting the answer), or can't (why and what the owner can do). A queued answer SHALL receive a second reply when it is consumed. Effects SHALL happen at most once per answer revision.
+#### Scenario: Duplicate scheduler visits
+- **WHEN** two scheduler visits reach the same boundary
+- **THEN** the window's fenced claim lets only one start anything
+
+### Requirement: Carry-over as referenced lineage
+At close, unfinished work SHALL be referenced in the next window, not reissued: an open PR, in-flight run or possibly-sent effect SHALL stay owned by its original claim. The carry-over reference SHALL be recorded only after the old window's terminal receipt and once the target window exists, with the canonical work id and original sprint id. Re-dispatch of the same canonical work SHALL be refused at the dispatch and admission boundary while the original claim lives. The original window's miss SHALL stay immutable and a late success SHALL be credited once, as carried work. Keeping, reshaping or dropping a reference SHALL NOT by itself close a PR or widen authorized scope.
+
+#### Scenario: Open PR at close
+- **WHEN** a sprint closes with a crew PR still open
+- **THEN** the next window references the PR and no new run is dispatched for the same work
+
+#### Scenario: Reworded duplicate
+- **WHEN** the next plan contains a reworded issue over the same files as a carried item whose claim lives
+- **THEN** its dispatch is refused at admission
+
+#### Scenario: Late merge
+- **WHEN** a carried PR merges in the next window
+- **THEN** it is credited once to that window as carried work, and the original window's miss is unchanged
+
+#### Scenario: No next window yet
+- **WHEN** the next window is missed
+- **THEN** the carry-over reference waits on the missed record and is recorded when a window starts
+
+### Requirement: Replies are projections of receipts
+Each owner answer SHALL bind to its exact tenant, project, question, answer revision and consumer, with acceptance and effect receipts written by the real consumer. The owner SHALL be shown accepted, queued (with plan and date only when scheduled), in progress, done (only on a verified terminal effect), failed, unknown (possibly sent, being reconciled), needs a choice, can't, or withdrawn. An unknown effect SHALL be reconciled before any retry and never replayed; replies SHALL go through a durable de-duplicated outbox; a queued answer SHALL get a second reply on any terminal outcome. An older revision, another project's answer or an old answer SHALL NOT act.
+
+#### Scenario: Crash after the effect
+- **WHEN** the consumer crashes after acting and before writing its effect receipt
+- **THEN** the state is unknown, it is reconciled against the external system, the effect is not repeated, and the reply reflects the reconciled outcome
+
+#### Scenario: Queued plan superseded
+- **WHEN** an answer was queued for a plan that is then superseded
+- **THEN** the owner receives a withdrawn reply saying what happened
 
 #### Scenario: Free-text instruction
 - **WHEN** the owner answers "Commit the example file" and no typed option matches
-- **THEN** the owner receives a clarifying offer quoting the answer with typed options, and nothing is executed from the free text
+- **THEN** the owner receives an inert clarifying offer quoting the answer, and nothing executes
 
-#### Scenario: Answer queued for the next plan
-- **WHEN** the owner's answer is consumed only by the next sprint plan
-- **THEN** the reply names that plan and its date, and a second reply follows when the plan uses it
-
-#### Scenario: Nothing can carry it out
+#### Scenario: Missing consumer
 - **WHEN** the answer asks for something no consumer supports
-- **THEN** the reply says it can't be done automatically, why, and what the owner can do
+- **THEN** the reply is can't, with why and what the owner can do
 
-### Requirement: Merge answers are carried out where allowed
-An explicit merge answer on a question bound to one PR and head SHALL become the typed merge ruling and go through the normal merge path when the project's consent permits a crew merge at the PR's risk, marking a draft PR ready within that path. When consent does not permit it, the reply SHALL say so and link the PR, and nothing SHALL merge.
-
-#### Scenario: Merge permitted
-- **WHEN** the owner answers "merge it" on a crew-approved draft PR at its current head and consent permits a crew merge
-- **THEN** the PR is marked ready and merged through the gate, and the reply says it merged with a link
+### Requirement: Merge and ready are separately authorized
+Only an authenticated typed option bound to the exact tenant, project, repo, PR number, full head SHA and current answer revision SHALL be actionable for a merge; a missing asked head SHALL never match. At the effect the consumer SHALL re-check owner authority, risk, reviews at the head, CI, branch protection, merge consent and admission, and a head or authority change SHALL invalidate the answer. Marking a draft ready SHALL be a separate effect, authorized explicitly, never a side effect of a denied or merely permitted merge. Receipts SHALL distinguish ready-only from merged, and human or foreign PRs SHALL be untouched.
 
 #### Scenario: Merge not permitted
-- **WHEN** the owner answers "merge it" and consent does not permit a crew merge
-- **THEN** nothing merges and the reply explains why and links the PR
+- **WHEN** the owner's typed merge option is for a draft PR and consent does not permit a crew merge
+- **THEN** neither ready nor merge happens, and the reply explains why and links the PR
 
-#### Scenario: Older head
-- **WHEN** the merge answer refers to a head that is no longer current
-- **THEN** the ask is withdrawn and asked again for the current head
+#### Scenario: Wrong repo
+- **WHEN** a merge answer names a PR number that exists in another repo of the same project
+- **THEN** it does not match and nothing happens
+
+#### Scenario: Ready succeeds, merge fails
+- **WHEN** an authorized ready succeeds and the merge then fails a gate
+- **THEN** the receipt records ready only and the reply says the merge did not happen and why
+
+#### Scenario: Edited answer or stale regrant
+- **WHEN** the owner edits the answer, or consent is revoked and regranted after the answer
+- **THEN** the old revision does not act and a fresh confirmation is asked
