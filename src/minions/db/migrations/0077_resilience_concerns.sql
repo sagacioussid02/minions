@@ -1,7 +1,8 @@
 -- team-resilience (#846) Stage 1: concerns and their observation receipts.
 -- Additive and append-only; no existing table is altered. One row per cause
--- (concern_id is a digest of tenant, project, repo key, cause key and
--- episode), and one idempotent receipt per observation. Nothing acts on
+-- (concern_id is a canonical digest of tenant, project, repo, cause key and
+-- episode), and one idempotent receipt per observation (receipt_id is a
+-- canonical digest of the concern and the sorted, unique evidence). Nothing acts on
 -- these rows in Stage 1 (observe only).
 -- RLS is strict like 0072-0076: an absent or empty app.tenant_id GUC sees no
 -- rows. The app role may SELECT and INSERT only.
@@ -10,12 +11,13 @@ CREATE TABLE IF NOT EXISTS resilience_concerns (
     tenant_id   UUID NOT NULL,
     concern_id  TEXT NOT NULL CHECK (concern_id ~ '^[0-9a-f]{32}$'),
     project_id  TEXT NOT NULL CHECK (project_id <> ''),
-    repo_key    TEXT NOT NULL CHECK (repo_key <> ''),
+    repo_id     TEXT CHECK (repo_id IS NULL OR repo_id <> ''),  -- NULL = project-level
     cause_key   TEXT NOT NULL CHECK (cause_key <> ''),
     episode     INTEGER NOT NULL DEFAULT 1 CHECK (episode >= 1),
     opened_at   TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (tenant_id, concern_id),
-    UNIQUE (tenant_id, project_id, repo_key, cause_key, episode)
+    -- concern_id is a canonical digest of (tenant, project, repo, cause,
+    -- episode); the store reads each row back and compares its identity.
+    PRIMARY KEY (tenant_id, concern_id)
 );
 
 CREATE TABLE IF NOT EXISTS resilience_observations (
@@ -27,7 +29,7 @@ CREATE TABLE IF NOT EXISTS resilience_observations (
     label        TEXT NOT NULL,
     reason       TEXT NOT NULL,
     items        TEXT[] NOT NULL DEFAULT '{}',
-    evidence     TEXT[] NOT NULL DEFAULT '{}',
+    evidence     TEXT[] NOT NULL CHECK (cardinality(evidence) >= 1),
     observed_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (tenant_id, receipt_id),
     CONSTRAINT resilience_observations_concern FOREIGN KEY (tenant_id, concern_id)

@@ -1,10 +1,17 @@
 """Concern store interface, in-memory and JSON backends (team-resilience D3).
 
 Append-only in Stage 1: a concern row is written once per cause (one per
-tenant, project, repo and cause key, episode 1), and each observation is an
-idempotent receipt keyed by its detector and evidence. Counts and last-seen
-are derived from the receipts, so a replay or a duplicate worker writes
-nothing twice. Nothing here acts on a concern.
+tenant, project, repository and cause key, episode 1), and each observation
+is one immutable receipt keyed by its canonical receipt key (detector,
+scope, cause key, sorted unique evidence). Counts and last-seen derive from
+the receipts, so a replay, a reordered replay or a duplicate worker writes
+nothing twice.
+
+Writes are refused, whole, when anything in the batch is out of scope: an
+observation outside its concern's tenant, project or repository (Concern
+refuses it at construction), a batch spanning tenants, or a receipt key
+that already holds a different payload, or a concern id whose stored
+identity differs. Nothing here acts on a concern.
 """
 
 from __future__ import annotations
@@ -19,24 +26,31 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from minions.resilience.concerns import Concern
+import filelock
+
+from minions.resilience.concerns import Concern, ConcernKey
 from minions.resilience.detectors import Observation
 
 
-def _repo_key(repo_id: str | None) -> str:
-    return repo_id or "*"
+class ConcernStoreError(ValueError):
+    """A batch was refused: out of scope or conflicting with stored records."""
+
+
+def _digest(*parts: object) -> str:
+    # Canonical, type-tagged serialization: no delimiter or sentinel can
+    # make two different identities collide.
+    blob = json.dumps(list(parts), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
 def concern_id(
     tenant_id: str, project_id: str, repo_id: str | None, cause_key: str, episode: int = 1
 ) -> str:
-    blob = f"{tenant_id}|{project_id}|{_repo_key(repo_id)}|{cause_key}|{episode}"
-    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+    return _digest("concern", tenant_id, project_id, repo_id, cause_key, episode)
 
 
 def receipt_id(concern: str, o: Observation) -> str:
-    blob = json.dumps([concern, o.detector, list(o.evidence)], separators=(",", ":"))
-    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+    return _digest("receipt", concern, *o.receipt_key[:5], list(o.evidence))
 
 
 @dataclass(frozen=True)
@@ -50,6 +64,15 @@ class ObservationReceipt:
     evidence: tuple[str, ...]
     observed_at: datetime
 
+    def same_payload(self, o: Observation) -> bool:
+        return (self.detector, self.label, self.reason, self.items, self.evidence) == (
+            o.detector,
+            o.label,
+            o.reason,
+            o.items,
+            o.evidence,
+        )
+
 
 @dataclass(frozen=True)
 class ConcernRecord:
@@ -61,6 +84,10 @@ class ConcernRecord:
     episode: int
     opened_at: datetime
     receipts: tuple[ObservationReceipt, ...]
+
+    @property
+    def key(self) -> ConcernKey:
+        return ConcernKey(self.tenant_id, self.project_id, self.repo_id, self.cause_key)
 
     @property
     def detectors(self) -> tuple[str, ...]:
@@ -77,45 +104,56 @@ class ConcernRecord:
 
 class ConcernStore(Protocol):
     def record(self, concerns: list[Concern], now: datetime) -> list[ConcernRecord]:
-        """Write each concern (once) and its new observation receipts; return
-        the stored records for those concerns."""
+        """Write each concern (once) and its new receipts, all or nothing;
+        return the stored records for those concerns, once each."""
         ...
 
     def list_for(self, tenant_id: str, project_id: str) -> list[ConcernRecord]: ...
 
 
-def _plan(
+def batch_tenant(concerns: list[Concern]) -> str | None:
+    """The one tenant a batch belongs to; a mixed batch is refused."""
+    tenants = {c.key.tenant_id for c in concerns}
+    if len(tenants) > 1:
+        raise ConcernStoreError("a batch spans more than one tenant")
+    return next(iter(tenants), None)
+
+
+def plan_batch(
     existing: dict[str, ConcernRecord], concerns: list[Concern], now: datetime
-) -> dict[str, ConcernRecord]:
+) -> tuple[dict[str, ConcernRecord], list[str]]:
+    """The records after this batch and the ids it touched, or a refusal.
+    Pure: nothing is written unless the whole batch is valid."""
+    batch_tenant(concerns)
     out = dict(existing)
+    touched: list[str] = []
     for c in concerns:
         k = c.key
         cid = concern_id(k.tenant_id, k.project_id, k.repo_id, k.cause_key)
         prev = out.get(cid)
-        have = {r.receipt_id for r in prev.receipts} if prev else set()
-        new = [
-            ObservationReceipt(
-                receipt_id(cid, o), cid, o.detector, o.label, o.reason, o.items, o.evidence, now
+        if prev is not None and prev.key != k:
+            raise ConcernStoreError("concern id collides with a different stored identity")
+        receipts = list(prev.receipts) if prev else []
+        by_id = {r.receipt_id: r for r in receipts}
+        for o in c.observations:
+            rid = receipt_id(cid, o)
+            have = by_id.get(rid)
+            if have is not None:
+                if not have.same_payload(o):
+                    raise ConcernStoreError("receipt key already holds a different payload")
+                continue
+            r = ObservationReceipt(
+                rid, cid, o.detector, o.label, o.reason, o.items, o.evidence, now
             )
-            for o in c.observations
-            if receipt_id(cid, o) not in have
-        ]
-        if prev is None:
-            out[cid] = ConcernRecord(
-                cid, k.tenant_id, k.project_id, k.repo_id, k.cause_key, 1, now, tuple(new)
-            )
-        elif new:
-            out[cid] = ConcernRecord(
-                prev.concern_id,
-                prev.tenant_id,
-                prev.project_id,
-                prev.repo_id,
-                prev.cause_key,
-                prev.episode,
-                prev.opened_at,
-                prev.receipts + tuple(new),
-            )
-    return out
+            by_id[rid] = r
+            receipts.append(r)
+        opened = prev.opened_at if prev else now
+        out[cid] = ConcernRecord(
+            cid, k.tenant_id, k.project_id, k.repo_id, k.cause_key, 1, opened, tuple(receipts)
+        )
+        if cid not in touched:
+            touched.append(cid)
+    return out, touched
 
 
 class InMemoryConcernStore:
@@ -125,12 +163,9 @@ class InMemoryConcernStore:
 
     def record(self, concerns: list[Concern], now: datetime) -> list[ConcernRecord]:
         with self._lock:
-            self._rows = _plan(self._rows, concerns, now)
-            ids = {
-                concern_id(c.key.tenant_id, c.key.project_id, c.key.repo_id, c.key.cause_key)
-                for c in concerns
-            }
-            return [self._rows[i] for i in sorted(ids)]
+            rows, touched = plan_batch(self._rows, concerns, now)
+            self._rows = rows
+            return [rows[i] for i in touched]
 
     def list_for(self, tenant_id: str, project_id: str) -> list[ConcernRecord]:
         return sorted(
@@ -177,11 +212,16 @@ def _from_json(d: dict[str, object]) -> ConcernRecord:
 
 
 class JsonConcernStore:
-    """A JSON file, rewritten atomically under a process lock (dev, tests)."""
+    """A JSON file (dev, tests). Each write holds an OS file lock across
+    read, merge and atomic replace, so two instances or processes on one
+    path never lose each other's receipts."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._lock = threading.Lock()
+
+    def _lock(self) -> filelock.FileLock:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return filelock.FileLock(str(self.path) + ".lock", timeout=10)
 
     def _load(self) -> dict[str, ConcernRecord]:
         if not self.path.exists():
@@ -190,28 +230,21 @@ class JsonConcernStore:
         return {k: _from_json(v) for k, v in raw.items()}
 
     def _save(self, rows: dict[str, ConcernRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".concerns-")
         with os.fdopen(fd, "w") as f:
             json.dump({k: _to_json(v) for k, v in rows.items()}, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
 
     def record(self, concerns: list[Concern], now: datetime) -> list[ConcernRecord]:
-        with self._lock:
-            rows = _plan(self._load(), concerns, now)
+        with self._lock():
+            rows, touched = plan_batch(self._load(), concerns, now)
             self._save(rows)
-            ids = {
-                concern_id(c.key.tenant_id, c.key.project_id, c.key.repo_id, c.key.cause_key)
-                for c in concerns
-            }
-            return [rows[i] for i in sorted(ids)]
+            return [rows[i] for i in touched]
 
     def list_for(self, tenant_id: str, project_id: str) -> list[ConcernRecord]:
+        with self._lock():
+            rows = self._load()
         return sorted(
-            (
-                r
-                for r in self._load().values()
-                if (r.tenant_id, r.project_id) == (tenant_id, project_id)
-            ),
+            (r for r in rows.values() if (r.tenant_id, r.project_id) == (tenant_id, project_id)),
             key=lambda r: r.cause_key,
         )
