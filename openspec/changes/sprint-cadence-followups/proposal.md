@@ -59,13 +59,19 @@ only):
 2. **Plan ahead of the boundary.** A speculative draft is written before
    the current window ends, so the owner has time to approve it, and it is
    reconciled with the final results at close; a material change needs a
-   fresh approval. If no plan is approved by the boundary, the window is
-   recorded as missed and waiting on the owner, unless the owner has turned
-   on a narrow partial start for the project. *(Owner decision 1.)*
-3. **Unfinished work carries over.** At close, each unfinished item is
-   carried to the next sprint through the existing T11 transition, keeping
-   its original sprint id, so the old sprint's KPIs record the miss honestly
-   and the new plan shows it as carried, not new.
+   fresh approval. If no plan is approved by the boundary, the window waits,
+   shown as waiting on the owner; it starts as soon as a plan is approved
+   within the window (recording the real start), and is recorded as missed
+   only if it is still unstartable at the window's end. A narrow partial
+   start is possible only if the owner turns it on for the project.
+   *(Owner decision 1.)*
+3. **Unfinished work carries over.** The close writes a durable carry-over
+   reference for each unfinished item in the same transaction, keeping its
+   original sprint id, so the old sprint's KPIs record the miss honestly and
+   the new plan shows it as carried, not new. The existing T11 transition
+   records the real handoff later, once the next sprint has started and the
+   old claim has ended; a reference whose work merged in the meantime is
+   fulfilled and never run again.
 4. **The next plan learns from the last.** The close writes the sprint's KPI
    result and, for projects in scope (owner decision 2; by default the
    existing knowledge cohort only), a retro. The next plan must read them

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A logical sprint clock
-Sprint windows SHALL be logical UTC intervals keyed by tenant, project and window index. Each window SHALL start exactly at its predecessor's stored end and last the effective cadence version in force when it is created, and its interval SHALL then be immutable; a cadence change SHALL apply from the next window created. Each window SHALL end in exactly one terminal disposition, started or missed, and SHALL be boundary pending until then. A start visit after the window has ended SHALL record missed and SHALL NOT start expired work; one inside the window MAY start, recording scheduled start, actual start and delay. A missed window SHALL burn no sprint number and SHALL NOT be a Sprint. Start and close SHALL take one fenced claim per window; an obsolete job identity SHALL be refused and recorded, while the canonical close of a window that actually started SHALL be re-enqueued and run as recovery, judging KPIs on evidence pinned at the window's cutoff. A stored interval SHALL NOT be rewritten.
+Sprint windows SHALL be logical UTC intervals keyed by tenant, project and window index. Each window SHALL start exactly at its predecessor's stored end and last the effective cadence version in force when it is created, and its interval SHALL then be immutable; a cadence change SHALL apply from the next window created. Each window SHALL end in exactly one terminal disposition, started or missed. A window with no start SHALL be boundary pending from its logical start to its logical end, MAY start at any time in that interval once a plan is authorized (recording scheduled start, actual start and delay, with nothing backdated), and SHALL be finalized missed at its logical end if still unstartable. A start visit after the window has ended SHALL record missed and SHALL NOT start expired work. A missed or ended window SHALL NOT reopen. A missed window SHALL burn no sprint number and SHALL NOT be a Sprint. Start and close SHALL take one fenced claim per window; an obsolete job identity SHALL be refused and recorded, while the canonical close of a window that actually started SHALL be re-enqueued and run as recovery, judging KPIs on evidence pinned at the window's cutoff, or as unverified when that evidence cannot be reconstructed, never on later evidence presented as on time. A stored interval SHALL NOT be rewritten.
 
 #### Scenario: Frozen payload disagrees with the window
 - **WHEN** a job scheduled from a one-hour frozen payload tries to close a window whose stored cadence is weekly
@@ -21,11 +21,15 @@ Sprint windows SHALL be logical UTC intervals keyed by tenant, project and windo
 
 #### Scenario: Cadence edit, outage and delayed close
 - **WHEN** the cadence changes from one hour to 168 hours during window 3, the scheduler is then down past window 3's end while its work is active, and recovers later
-- **THEN** window 3 keeps its one-hour interval and is closed by a recovery close judged on its cutoff evidence, and window 4 starts at window 3's end with a 168-hour interval
+- **THEN** window 3 keeps its one-hour interval and is closed by a recovery close judged on its cutoff evidence (or unverified if that evidence cannot be reconstructed), and window 4's logical start is window 3's end with a 168-hour interval, with its actual start recorded separately after recovery
 
-#### Scenario: Waiting on the owner
-- **WHEN** a boundary passes with no approved plan and partial start is off
-- **THEN** the window is recorded as missed, waiting on the owner, not as on time
+#### Scenario: Waiting on the owner, approved within the window
+- **WHEN** a one-hour window begins at 10:00 with no approved plan, partial start is off, and the owner approves the plan at 10:15
+- **THEN** the window is shown as waiting on the owner from 10:00, starts at 10:15 with the delay recorded, and still ends at 11:00
+
+#### Scenario: Waiting on the owner, no approval
+- **WHEN** the same window reaches 11:00 with no approved plan
+- **THEN** it is finalized missed with reason waiting on the owner, and it never reopens
 
 ### Requirement: Sprints close on time
 A sprint SHALL close at its window end whether or not its items finished, under the window's fenced claim, and its terminal receipt SHALL release the next window. The closed window's KPI judgment SHALL be immutable; later merges SHALL only append fulfillment records.
@@ -65,11 +69,11 @@ The next plan SHALL be drafted at a lead time before the window ends as an immut
 - **THEN** it is recorded as presented, not applied
 
 ### Requirement: Partial start only by explicit owner decision
-Partial start SHALL be off unless the owner turns it on for the project, and SHALL NOT be implied by issue-filing or sprint-plan permits. When on, an item SHALL start only if its class is auto-approvable and not never-auto-approve, it has no dependency on an unapproved item, its scope and risk are within its own bound, budget and caps are proven and its action-specific execution authority is in force (merge consent is not a substitute), and it SHALL pass admission at the effect. Items that do not qualify SHALL stay pending, bound to the exact immutable revision; a later owner approval of a held item within the same live window SHALL start it only after reconciliation against the current state and a fresh admission, and new material scope SHALL need a new revision. No held item SHALL start after its window ends, and no approval SHALL apply retroactively. Missing settings or unknown evidence SHALL mean no effect; zero eligible items SHALL mean a missed window.
+Partial start SHALL be off unless the owner turns it on for the project, and SHALL NOT be implied by issue-filing or sprint-plan permits. When on, an item SHALL start only if its class is auto-approvable and not never-auto-approve, it has no dependency on an unapproved item, its scope and risk are within its own bound, budget and caps are proven and its action-specific execution authority is in force (merge consent is not a substitute), and it SHALL pass admission at the effect. Items that do not qualify SHALL stay pending, bound to the exact immutable revision; a later owner approval of a held item within the same live window SHALL start it only after reconciliation against the current state and a fresh admission, and new material scope SHALL need a new revision. No held item SHALL start after its window ends, and no approval SHALL apply retroactively. Missing settings or unknown evidence SHALL mean no effect; with zero eligible items the window SHALL stay boundary pending and be finalized missed at its logical end unless a plan is authorized before then.
 
 #### Scenario: Setting off
 - **WHEN** a mixed feature and bug plan is unapproved at the boundary and partial start is off
-- **THEN** nothing starts and the window is missed, waiting on the owner
+- **THEN** nothing starts; the window waits on the owner and is finalized missed at its logical end unless the plan is approved before then
 
 #### Scenario: Dependency on a feature
 - **WHEN** partial start is on and a bug item depends on an unapproved feature item
@@ -96,7 +100,7 @@ Partial start SHALL be off unless the owner turns it on for the project, and SHA
 - **THEN** the window's fenced claim lets only one start anything
 
 ### Requirement: Carry-over as referenced lineage
-The terminal close receipt SHALL write, in the same transaction, one durable carry-over reference per unfinished item, unique per tenant, project, origin window and canonical work id, whether or not a next window can start. A reference SHALL transfer nothing: an open PR, in-flight run or possibly-sent effect SHALL stay owned by its original claim. The lifecycle handoff (T11) SHALL run only when the target is a started Sprint and the old claim is relinquished or terminal, atomically with the dispatch-guard claim transfer, and SHALL be idempotent. Re-dispatch of the same canonical work SHALL be refused while the original claim lives. The origin window's miss SHALL stay immutable; a carried item landing later SHALL be recorded once as a carried fulfillment, SHALL NOT satisfy a new window's new-work floor and SHALL NOT be counted in two windows. The next plan SHALL record a reason for keeping, reshaping or dropping each reference, and that decision SHALL NOT by itself close a PR or widen authorized scope.
+The terminal close receipt SHALL write, in the same transaction, one durable carry-over reference per unfinished item, unique per tenant, project, origin window and canonical work id, whether or not a next window can start. A reference SHALL transfer nothing: an open PR, in-flight run or possibly-sent effect SHALL stay owned by its original claim. The lifecycle handoff (T11) SHALL run only when the target is a started Sprint and the old claim is relinquished or terminal, atomically with the dispatch-guard claim transfer, and SHALL be idempotent. Re-dispatch of the same canonical work SHALL be refused while the original claim lives. A carried item that merges or ends legitimately SHALL mark its reference fulfilled, and a fulfilled reference SHALL NOT be eligible for another run. The origin window's miss SHALL stay immutable; a carried item landing later SHALL be recorded once as a carried fulfillment, SHALL NOT satisfy a new window's new-work floor and SHALL NOT be counted in two windows. The next plan SHALL record a reason for keeping, reshaping or dropping each reference, and that decision SHALL NOT by itself close a PR or widen authorized scope.
 
 #### Scenario: Open PR at close
 - **WHEN** a sprint closes with a crew PR still open
@@ -124,7 +128,7 @@ The terminal close receipt SHALL write, in the same transaction, one durable car
 
 #### Scenario: Late merge across missed windows
 - **WHEN** a carried PR merges while the next two windows are missed
-- **THEN** it is recorded once as a carried fulfillment, not as new work, and the origin window's miss is unchanged
+- **THEN** its reference is fulfilled and never run again, it is recorded once as a carried fulfillment, not as new work, and the origin window's miss is unchanged
 
 #### Scenario: Drop with a reason
 - **WHEN** the next plan drops a carried reference

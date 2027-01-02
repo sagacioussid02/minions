@@ -22,9 +22,14 @@ change, not parallel implementations. Both owner decisions default to deny.
   created: window 3 keeps its interval, and window 4 starts at window 3's
   end and lasts 168 h. Missed windows (T13) chain the same way.
 - **One terminal disposition.** Each window ends in exactly one of
-  **started** or **missed**, unique on its key. Before its start deadline a
-  window is **boundary pending**; the disposition is final only when decided
-  under the fence. A missed window is a record, not a Sprint.
+  **started** or **missed**, unique on its key. From its logical start until
+  its logical end a window with no start is **boundary pending** (shown as
+  waiting, with the reason, such as waiting on the owner). It may start at
+  any time before its logical end once a plan is authorized, recording the
+  actual start (a 1 h window at 10:00 whose plan is approved at 10:15 starts
+  at 10:15, ending at 11:00; nothing is backdated). If it is still
+  unstartable at its logical end, it is finalized **missed** then. A missed
+  or ended window never reopens. A missed window is a record, not a Sprint.
 - **Late visits.** A start visit that arrives after its window has ended
   records **missed** and never starts expired work (a scheduler 2 h late for
   a 1 h window). One that arrives inside its window may start, recording the
@@ -39,8 +44,12 @@ change, not parallel implementations. Both owner decisions default to deny.
   `said_vs_did`. A window that actually started and is still running past
   its end is **not** abandoned: its canonical close is re-enqueued and runs
   as a late close or recovery. Its KPI judgment observes the evidence pinned
-  at the window's cutoff, not the time the recovery ran. The stored interval
-  is never rewritten.
+  at the window's cutoff, not the time the recovery ran; if that evidence
+  cannot be reconstructed, the judgment is **unverified**, and later
+  evidence is never substituted as if it were on time. The next window's
+  logical start stays the old window's end, and its actual start is recorded
+  separately when recovery lets it start. The stored interval is never
+  rewritten.
 - B1's startup and Sprint 0 gates stay authoritative for a project's first
   window.
 
@@ -107,8 +116,9 @@ same live window**, it may start only after A2 reconciliation against the
 current state and a fresh B2 admission; if that reconciliation finds new
 material scope, it needs a new revision and approval. No held item starts
 after its window has ended, and no approval is applied retroactively. With
-partial start off, or zero eligible items, nothing executes and the window
-stays honestly boundary pending until its disposition.
+partial start off, or zero eligible items, nothing executes: the window
+stays boundary pending and may still start before its logical end if a plan
+is authorized, and is finalized missed at its logical end otherwise.
 
 ## D4. Carry-over as referenced lineage
 
@@ -132,6 +142,9 @@ Two distinct records, to break the close/reconcile/start cycle:
 - **Fencing at dispatch.** While the original claim lives, re-dispatch of
   the same canonical work (a reworded issue over the same files, a
   concurrent restart, a third sprint) is refused by the T4 guard.
+- **Fulfilled references.** A carried item that merges, or ends
+  legitimately, marks its reference **fulfilled**. A fulfilled reference is
+  never eligible for another run, even though the old claim is now terminal.
 - **KPIs.** The origin window's miss stays immutable. A carried item that
   lands later, before the next window starts or across missed windows, is
   recorded as a carried fulfillment under the window it lands in (or under
