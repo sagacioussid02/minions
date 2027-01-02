@@ -5,7 +5,12 @@ unavailable states and one pinned version (D1), access and privacy enforced
 in the query and on every read (D2), durable render admission, budget and
 aftermath (D4), retention lifecycle and owner opt-ins (D5), license and cost
 as a fail-closed guard (D6), deterministic meeting pacing with visible
-omissions (D7). Approval is per stage (D9). This change stays optional and is
+omissions (D7). Approval is per stage (D9). r3 (Dot's r2): audience scope
+bound into record, render and share identity, tokens for authenticated
+authorized viewers only (D1, D2); the pin is a durable row created only on an
+authorized POST, with its own retention (D1, D5); authority, license and
+consent re-checked at claim and at each external effect, license checked at
+use, and the Stage 3 spike gated like Stage 2 (D4, D6, D7). This change stays optional and is
 not a beta or delivery blocker; #846, #847 and factual HQ come first.
 
 ## D1. One pinned, evidence-bound record
@@ -17,7 +22,25 @@ and `as_of`, and never mutated. The Player and any later export read the
 same pinned record by hash; a newer build of the same sprint is a new
 record, not an edit.
 
-**Identity.** A record is keyed by the canonical tenant id, project id and
+**Creation and storage.** A pin is a durable row in a new store (3-file
+pattern, migration number from the owner, approved with Stage 1). It is
+created only by an authorized `POST /api/sprints/[sprint_id]/recap` when an
+authorized viewer presses Watch recap; a `GET` never creates or changes a
+pin, and nothing schedules pin creation. Creation is atomic on the record
+identity, so two presses share one pin. Pins follow the retention rules in
+D5.
+
+**Audience scope.** Viewers of one project can hold different item grants.
+The record's identity includes an **audience scope digest**: the sorted ids
+of every included item with its visibility class, plus the redaction
+version. Every read of a pin (record, Player, export file, share) re-checks
+that the subject is authorized on every included item now. If not, the
+read is refused and the subject can press Watch recap again to build a pin
+scoped to their own grants; an owner's pin is never served to a viewer
+missing a grant. Revoking a grant later makes that viewer's reads of any pin
+containing the item fail.
+
+**Identity.** A record is keyed by the audience scope digest and the canonical tenant id, project id and
 repo id, the immutable closed sprint id, the sprint's close cutoff, and the
 ids and revisions of every receipt it cites (close terminal receipt, KPI
 snapshot, carry-over references, retro). Display numbers and slugs are
@@ -41,7 +64,11 @@ silently in a way that implies success, and never shows unknown as zero.
 | Retro | `knowledge_retros` with status `written` | Shows the retro's scope and version; stale if a newer written retro exists. A bounded digest (at most 4 lines) with "N more lines not shown". `pending` and `unverified` are `unavailable` |
 | Next | the next sprint's current approved revision | Names that revision's goal. With no approved revision, the scene says "Next plan not approved yet" (provisional goal shown only if labeled provisional). Never matched by display number alone |
 
-Acceptance fixtures: zero shipped vs unreadable receipts, a late merge after
+The video's closing frame shows `as_of` and the source revisions it cites.
+
+Acceptance fixtures: an open sprint (no pin), an unwritten or stale retro,
+owner A pins and viewer B in the same project lacks a private item in it,
+a grant revoked after pinning, zero shipped vs unreadable receipts, a late merge after
 the cutoff, a superseded goal revision, rolling vs window metrics, two repos
 with the same name, and a retro superseded after pinning.
 
@@ -65,7 +92,13 @@ with the same name, and a retro superseded after pinning.
   needs.
 - **Sharing.** The default path has no public links. Sharing is a separate
   owner action: HQ shows a preview of exactly what will be shared, then
-  issues a scoped, expiring, revocable token for that one pinned record.
+  issues a scoped, expiring, revocable token for that one pinned record and
+  audience scope. A token works only for an **authenticated** subject who is
+  authorized on every included item at the time of the read; it adds no
+  access of its own. The preview copy states this. Sharing with anyone
+  outside HQ's existing grants (a public audience) is out of scope and
+  needs its own spec and owner confirmation of the exact sanitized public
+  content.
   No raw Blob URL is ever exposed; responses are `Cache-Control: private,
   no-store` and `X-Robots-Tag: noindex`; every share and view is audited.
 - **Revocation.** Turning the setting off, revoking a grant or deleting the
@@ -109,6 +142,17 @@ cost.
   are bounded. Output is accepted only with a verified digest and a playable
   file. The sandbox is always stopped; the claim is released only when it is
   proven unused; the actual cost is recorded even for aborted renders.
+- **Re-checks.** Authority, license basis, consent, composition version and
+  caps are checked again when the outbox worker claims the job and again
+  before each external effect (sandbox creation, upload, publishing the
+  file). Revocation, the setting turned off or consent withdrawn mid-job
+  cancels every effect not yet made; effects possibly already sent are
+  reconciled; the actual cost is recorded even on abort.
+- **Reuse.** A finished file for the same identity is served only if the
+  subject's permissions are current and the file's digest still matches.
+- **Triggers.** A render starts only from an authorized request by a
+  subject authorized on every included item, or from sprint close when the
+  owner gave the separate auto-render consent. Nothing else starts one.
 - **Isolation from delivery.** A render never dispatches GitHub or crew
   work, never holds a sprint clock, and sprint close never waits on a
   render.
@@ -135,6 +179,10 @@ Admission reserves against the current price and implies no spend authority.
   delete writes an idempotent receipt; a failed or unknown delete stays
   visible and is reconciled on a bounded schedule. A file is made
   inaccessible before it is deleted.
+- Pinned recap records (Stage 1) follow the same default: deleted 90 days
+  after their last view, or at once when the project or account is deleted,
+  with the same receipts. Share tokens expire with or before the file or
+  pin they point to.
 - Render rows keep only the metadata needed (identity, state, digest, cost,
   timestamps), not the record's text.
 - Reads of an older pinned record still check current permissions.
@@ -146,8 +194,11 @@ Admission reserves against the current price and implies no spend authority.
   that, automation **and** Player embedding need the Automators license.
 - The feature **fails closed**: `videos.enabled` cannot be turned on until
   the owner records the license basis (free-license eligibility confirmed,
-  or a Company License key added). HQ never buys a license and never exposes
-  a key to the browser.
+  or a Company License key added). The basis is checked **at each use**
+  (playback, export, share), not only when the setting is turned on: an
+  expired or withdrawn basis stops playback and export. HQ never buys a
+  license; a key is stored only as a server-side secret reference and never
+  reaches the browser or the record.
 - Remotion sends license telemetry for each render (IP address, domain,
   production or development, video or still), per its compliance page.
   The setting screen discloses this before consent; the offline reporting
@@ -177,7 +228,8 @@ Admission reserves against the current price and implies no spend authority.
   reduced motion, and a 2D fallback when WebGL fails.
 - **Spike first.** drei `Html` speech cards and cloud software WebGL; if
   either renders badly, cards move to a DOM layer above the canvas for the
-  video only.
+  video only. A cloud spike needs the same one-off owner approval, budget
+  admission and teardown as a Stage 2 render; a local render needs none.
 
 Fixtures: a 20+ seat meeting, one very long turn, missing avatar assets,
 WebGL failure, captions with special characters, and live SSE ordering and
@@ -195,9 +247,10 @@ the existing compare-and-set path with a history line.
 
 Each stage is approved, reviewed and built separately:
 
-1. **Stage 1:** pinned recap record and Player. Starts only after the
-   facts and contracts it reads are available (#847's snapshot and
-   carry-over are shown as `not_built` until then). No cloud rendering.
+1. **Stage 1:** pinned recap record (a durable store) and Player. Starts
+   only after the facts and contracts it reads are available (#847's
+   snapshot and carry-over are shown as `not_built` until then). No MP4
+   and no cloud rendering; it still uses HQ's existing hosting and database.
 2. **Stage 2:** export, admission, sharing and retention. Needs owner
    decisions 1 to 3, cloud-render consent and a separate yes for the first
    paid spike.

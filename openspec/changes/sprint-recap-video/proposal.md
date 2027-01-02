@@ -26,8 +26,9 @@ React components, with no new data and no model calls.
    (`SprintRecap`, 45 to 60 seconds, 1920x1080 at 30 fps) renders the record
    as seven scenes: title, shipped, scoreboard, carried over, crew, lessons,
    next. HQ plays it in the browser with `@remotion/player` behind a Watch
-   recap button on each closed sprint. No server renders, no storage, no
-   spend; Player previews are not renders under Remotion's license.
+   recap button on each closed sprint. No MP4 and no cloud render; the
+   pinned recap record is stored (a new store) and HQ's existing hosting
+   serves it. Player previews are not renders under Remotion's license.
 3. **MP4 export, on request.** (Later stage.) An Export MP4 button renders
    the file on Vercel Sandbox with `@remotion/vercel` into a private Vercel
    Blob, and HQ serves it through a tenant-checked route. Nothing renders at
