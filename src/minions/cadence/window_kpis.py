@@ -16,20 +16,24 @@ not raw API rows, and every rule fails closed:
 - naive or out-of-order timestamps make the metric unknown instead of
   crashing the close; dry-run, skipped or unverified merges never count.
 
-Readings carry the window's tenant, project, index, cutoff evidence id and
-the frozen definition version, with one evidence id per sample, which is
-the contract ``snapshot.KpiReading`` checks. Pure: receipts in, readings out.
+Readings use the one shared contract in ``snapshot``: they bind to the
+window's ``CutoffReceipt`` (bounds, cutoff time, watermark, evidence
+digest) by its receipt id, are produced only for frozen definitions whose
+source is ``computed`` and whose scope is this repository
+(``repo:<owner/name>``), carry that definition's version, and hold one
+evidence id per sample. Each definition's own minimum sample count
+applies. Pure: receipts in, readings out.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
-from minions.cadence.snapshot import KpiReading
+from minions.cadence.snapshot import CutoffReceipt, KpiDefinition, KpiReading
 from minions.kpis import rules
 
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)/?$")
@@ -50,25 +54,39 @@ def canonical_pr(url: str | None) -> tuple[str, str] | None:
 
 @dataclass(frozen=True)
 class WindowSource:
-    """The window the readings are for, and how its sources were read."""
+    """The bound cutoff the readings are for, the repository they cover,
+    and whether every source page was read with nothing capped."""
 
-    tenant_id: str
-    project_id: str
-    window_index: int
+    cutoff: CutoffReceipt
     repo: str
-    start: datetime
-    end: datetime
-    cutoff_at: datetime
-    cutoff_evidence: str
-    complete: bool  # every source page read, nothing capped
+    complete: bool
+
+    @property
+    def tenant_id(self) -> str:
+        return self.cutoff.tenant_id
+
+    @property
+    def project_id(self) -> str:
+        return self.cutoff.project_id
+
+    @property
+    def start(self) -> datetime:
+        return self.cutoff.window_start
+
+    @property
+    def end(self) -> datetime:
+        return self.cutoff.window_end
+
+    @property
+    def cutoff_at(self) -> datetime:
+        return self.cutoff.cutoff_at
+
+    @property
+    def scope(self) -> str:
+        return f"repo:{self.repo.strip().lower()}"
 
     def usable(self) -> bool:
-        return (
-            self.complete
-            and bool(self.cutoff_evidence.strip())
-            and all(_utc(t) for t in (self.start, self.end, self.cutoff_at))
-            and self.start < self.end <= self.cutoff_at
-        )
+        return self.complete and self.cutoff.complete and bool(self.repo.strip())
 
     def inside(self, at: datetime) -> bool:
         return self.start <= at < self.end
@@ -76,8 +94,12 @@ class WindowSource:
 
 @dataclass(frozen=True)
 class CiRunReceipt:
-    """One completed CI run attempt, as observed by a scoped adapter."""
+    """One completed CI run attempt, as observed by a scoped adapter for
+    one tenant and project. A run attempt is one sample, whatever head it
+    reports; two different records for one attempt make the metric unknown."""
 
+    tenant_id: str
+    project_id: str
     repo: str
     run_id: str
     attempt: int
@@ -89,7 +111,7 @@ class CiRunReceipt:
 
     @property
     def sample_id(self) -> str:
-        return f"run:{self.repo.lower()}:{self.run_id}:{self.attempt}:{self.head_sha}"
+        return f"run:{self.repo.strip().lower()}:{self.run_id.strip()}:{self.attempt}"
 
 
 @dataclass  # not frozen: kpis.rules.RunLike declares plain attributes
@@ -111,6 +133,11 @@ class ChangeReceipt:
     review_round: int = 0
     dry_run: bool = False
     skipped: bool = False
+
+
+def _pr_id(r: ChangeReceipt) -> str:
+    pr = canonical_pr(r.pr_url)
+    return pr[1] if pr else ""
 
 
 def change_receipt(run: Any, *, tenant_id: str, project_id: str, observed_at: datetime,
@@ -140,12 +167,26 @@ def change_receipt(run: Any, *, tenant_id: str, project_id: str, observed_at: da
     )
 
 
-def _reading(src: WindowSource, key: str, version: str, value: float | None,
+def _reading(src: WindowSource, d: KpiDefinition, value: float | None,
              ids: tuple[str, ...]) -> KpiReading:  # fmt: skip
+    c = src.cutoff
     return KpiReading(
-        src.tenant_id, src.project_id, src.window_index, src.cutoff_evidence,
-        key, version, value, len(ids), ids, "window",
+        c.tenant_id, c.project_id, c.window_index, c.receipt_id, d.key, d.version,
+        value, len(ids), ids, "computed", scope=src.scope, definition_digest=d.digest,
     )  # fmt: skip
+
+
+def _ours(definitions: Iterable[KpiDefinition], src: WindowSource,
+          keys: Sequence[str]) -> dict[str, KpiDefinition]:  # fmt: skip
+    """The computed definitions for this repository, one per key; a key
+    with two definitions is left out, so the snapshot records the conflict."""
+    seen: dict[str, set[KpiDefinition]] = {}
+    for d in definitions:
+        if d.key in keys and d.source == "computed" and d.scope == src.scope:
+            seen.setdefault(d.key, set()).add(d)
+    return {
+        k: next(iter(v)) for k, v in seen.items() if len(v) == 1 and next(iter(v)).min_samples >= 1
+    }
 
 
 def _ci_done(receipts: Iterable[CiRunReceipt], src: WindowSource) -> list[CiRunReceipt] | None:
@@ -159,7 +200,11 @@ def _ci_done(receipts: Iterable[CiRunReceipt], src: WindowSource) -> list[CiRunR
             return None
         if r.attempt < 1 or not r.head_sha.strip():
             return None
-        if r.repo.lower() != src.repo.lower():
+        if r.observed_at < r.completed_at:
+            return None  # observed before it completed: not a real observation
+        if (r.tenant_id, r.project_id) != (src.tenant_id, src.project_id):
+            return None  # a receipt from another scope: the source is mixed
+        if r.repo.strip().lower() != src.repo.strip().lower():
             continue
         if r.conclusion not in rules.COUNTED_CONCLUSIONS or not src.inside(r.completed_at):
             continue
@@ -172,54 +217,60 @@ def _ci_done(receipts: Iterable[CiRunReceipt], src: WindowSource) -> list[CiRunR
     return [by_id[k] for k in sorted(by_id)]
 
 
-def ci_readings(receipts: Iterable[CiRunReceipt], src: WindowSource, min_samples: int,
-                versions: dict[str, str]) -> dict[str, KpiReading]:  # fmt: skip
+def ci_readings(receipts: Iterable[CiRunReceipt], src: WindowSource,
+                definitions: Iterable[KpiDefinition]) -> dict[str, KpiReading]:  # fmt: skip
     """``ci_pass_rate`` and ``ci_duration`` for the window; nothing (so the
     snapshot records unknown) when the source or any receipt is unprovable."""
-    if min_samples < 1 or not src.usable():
+    defs = _ours(definitions, src, ("ci_pass_rate", "ci_duration"))
+    if not defs or not src.usable():
         return {}
     done = _ci_done(receipts, src)
     if done is None:
         return {}
-    rows = [{"conclusion": r.conclusion, "html_url": ""} for r in done]
-    rate = rules.ci_pass_rate_of(rows, min_samples)
-    timed = [r for r in done if r.started_at is not None]
-    minutes = [(r.completed_at - r.started_at).total_seconds() / 60 for r in timed if r.started_at]
-    dur = rules.ci_duration_of(minutes, min_samples)
     out: dict[str, KpiReading] = {}
-    if "ci_pass_rate" in versions:
-        out["ci_pass_rate"] = _reading(
-            src, "ci_pass_rate", versions["ci_pass_rate"], rate.value if rate else None,
-            tuple(r.sample_id for r in done),
-        )  # fmt: skip
-    if "ci_duration" in versions:
-        out["ci_duration"] = _reading(
-            src, "ci_duration", versions["ci_duration"], dur.value if dur else None,
-            tuple(r.sample_id for r in timed),
-        )  # fmt: skip
+    if (d := defs.get("ci_pass_rate")) is not None:
+        rows = [{"conclusion": r.conclusion, "html_url": ""} for r in done]
+        rate = rules.ci_pass_rate_of(rows, d.min_samples)
+        ids = tuple(r.sample_id for r in done)
+        out[d.key] = _reading(src, d, rate.value if rate else None, ids)
+    if (d := defs.get("ci_duration")) is not None:
+        timed = [r for r in done if r.started_at is not None]
+        minutes = [
+            (r.completed_at - r.started_at).total_seconds() / 60 for r in timed if r.started_at
+        ]
+        dur = rules.ci_duration_of(minutes, d.min_samples)
+        ids = tuple(r.sample_id for r in timed)
+        out[d.key] = _reading(src, d, dur.value if dur else None, ids)
     return out
 
 
-def change_readings(receipts: Iterable[ChangeReceipt], src: WindowSource, min_samples: int,
-                    versions: dict[str, str]) -> dict[str, KpiReading]:  # fmt: skip
+def change_readings(receipts: Iterable[ChangeReceipt], src: WindowSource,
+                    definitions: Iterable[KpiDefinition]) -> dict[str, KpiReading]:  # fmt: skip
     """``changes_with_tests`` (verified merges in the window) and
     ``rework_rate`` (changes completed in the window), each PR once."""
-    if min_samples < 1 or not src.usable():
+    defs = _ours(definitions, src, ("changes_with_tests", "rework_rate"))
+    if not defs or not src.usable():
         return {}
     by_pr: dict[str, ChangeReceipt] = {}
     for r in receipts:
         times = [r.completed_at, r.observed_at] + ([r.merged_at] if r.merged_at else [])
-        if not all(_utc(t) for t in times) or canonical_pr(r.pr_url) is None:
+        pr = canonical_pr(r.pr_url)
+        if not all(_utc(t) for t in times) or pr is None:
             return {}
         if (r.tenant_id, r.project_id) != (src.tenant_id, src.project_id):
             return {}  # a receipt from another scope: the source is mixed
-        if r.repo.lower() != src.repo.lower() or r.observed_at > src.cutoff_at:
+        if pr[0] != r.repo.strip().lower():
+            return {}  # the PR URL names another repository than the receipt claims
+        if any(r.observed_at < t for t in times):
+            return {}  # observed before the event it reports
+        if pr[0] != src.repo.strip().lower() or r.observed_at > src.cutoff_at:
             continue
-        key = r.pr_url or ""
+        key = pr[1]
+        norm = replace(r, repo=pr[0], pr_url=key)  # one PR however its URL was spelled
         prev = by_pr.get(key)
-        if prev is not None and prev != r:
+        if prev is not None and prev != norm:
             return {}
-        by_pr[key] = r
+        by_pr[key] = norm
     merged = [
         r for k, r in sorted(by_pr.items())
         if r.pr_state == "merged" and r.merge_verified and r.merged_at is not None
@@ -229,18 +280,14 @@ def change_readings(receipts: Iterable[ChangeReceipt], src: WindowSource, min_sa
         r for k, r in sorted(by_pr.items())
         if not r.dry_run and not r.skipped and src.inside(r.completed_at)
     ]  # fmt: skip
-    tests = rules.changes_with_tests_of(list(merged), min_samples)
-    rework = rules.rework_rate_of(list(opened), min_samples)
     code = [r for r in merged if rules.code_changes([r])]
     out: dict[str, KpiReading] = {}
-    if "changes_with_tests" in versions:
-        out["changes_with_tests"] = _reading(
-            src, "changes_with_tests", versions["changes_with_tests"],
-            tests.value if tests else None, tuple(r.pr_url or "" for r in code),
-        )  # fmt: skip
-    if "rework_rate" in versions:
-        out["rework_rate"] = _reading(
-            src, "rework_rate", versions["rework_rate"],
-            rework.value if rework else None, tuple(r.pr_url or "" for r in opened),
-        )  # fmt: skip
+    if (d := defs.get("changes_with_tests")) is not None:
+        tests = rules.changes_with_tests_of(list(merged), d.min_samples)
+        ids = tuple(_pr_id(r) for r in code)
+        out[d.key] = _reading(src, d, tests.value if tests else None, ids)
+    if (d := defs.get("rework_rate")) is not None:
+        rework = rules.rework_rate_of(list(opened), d.min_samples)
+        ids = tuple(_pr_id(r) for r in opened)
+        out[d.key] = _reading(src, d, rework.value if rework else None, ids)
     return out
