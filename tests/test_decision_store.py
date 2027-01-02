@@ -402,3 +402,124 @@ def test_patch_extra_expectations_make_a_conditional_claim(tmp_path):
         )
         is not None
     )
+
+
+def test_patch_extra_binds_the_pr_url_exactly(tmp_path):
+    """#534 r11: patch_extra can bind the record's PR URL as a field —
+    part of the exact pin the merge claim sends on. An expected URL
+    matches only that URL, and an expected None matches only a
+    record that carries none: absent-vs-present refuses in both
+    directions, in the same locked step as the write."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    d.pr_url = "https://github.test/pr/7"
+    store.save(d)
+    assert store.patch_extra(d.id, {"x": 1}, expect_tenant=None, expect_pr_url=None) is None
+    assert (
+        store.patch_extra(
+            d.id, {"x": 1}, expect_tenant=None, expect_pr_url="https://github.test/pr/8"
+        )
+        is None
+    )
+    assert (
+        store.patch_extra(
+            d.id, {"x": 1}, expect_tenant=None, expect_pr_url="https://github.test/pr/7"
+        )
+        is not None
+    )
+    legacy = _decision()
+    store.save(legacy)
+    assert (
+        store.patch_extra(legacy.id, {"x": 1}, expect_tenant=None, expect_pr_url=None) is not None
+    )
+    assert (
+        store.patch_extra(
+            legacy.id,
+            {"x": 1},
+            expect_tenant=None,
+            expect_pr_url="https://github.test/pr/7",
+        )
+        is None
+    )
+    # No expectation placed: the URL is not checked at all.
+    assert store.patch_extra(d.id, {"y": 2}, expect_tenant=None) is not None
+
+
+def test_the_guarded_settles_refuse_a_replaced_companion_attempt(tmp_path):
+    """#534 r11: settle_guarded and settle_marked can carry the
+    caller's exact expectation of the companion merge attempt their
+    clear would erase. When another writer has replaced the attempt,
+    the guarded write refuses outright — nothing settled, nothing
+    cleared — so a stale pass never erases the replacement claim;
+    the caller retries without the clear to settle its own effect."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    mine = {"attempt_id": "mine", "state": "confirmed"}
+    replacement = {"attempt_id": "replacement", "state": "intent"}
+    d = _decision()
+    d.__pydantic_extra__ = {"dossier_merge_attempt": dict(replacement)}
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED)
+    assert (
+        store.settle_guarded(
+            d.id,
+            expect_tenant=None,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            clear_keys=("dossier_merge_attempt",),
+            expect_extra={"dossier_merge_attempt": mine},
+        )
+        is None
+    )
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.APPROVED
+    assert (got.model_extra or {}).get("dossier_merge_attempt") == replacement
+    # The exact current attempt clears and settles in the same write.
+    done = store.settle_guarded(
+        d.id,
+        expect_tenant=None,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        clear_keys=("dossier_merge_attempt",),
+        expect_extra={"dossier_merge_attempt": replacement},
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    got = store.get(d.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_attempt") is None
+    # settle_marked: the same guard on the marked finish.
+    d2 = _decision()
+    marker = {"effect": "merged", "pr_number": 7}
+    d2.__pydantic_extra__ = {
+        "dossier_merge_reconcile": dict(marker),
+        "dossier_merge_attempt": dict(replacement),
+    }
+    store.save(d2)
+    store.update_status(d2.id, DecisionStatus.APPROVED)
+    assert (
+        store.settle_marked(
+            d2.id,
+            mark_key="dossier_merge_reconcile",
+            expect_mark=marker,
+            also_clear=("dossier_merge_attempt",),
+            expect_extra={"dossier_merge_attempt": mine},
+        )
+        is None
+    )
+    got = store.get(d2.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_reconcile") == marker
+    assert (got.model_extra or {}).get("dossier_merge_attempt") == replacement
+    done = store.settle_marked(
+        d2.id,
+        mark_key="dossier_merge_reconcile",
+        expect_mark=marker,
+        also_clear=("dossier_merge_attempt",),
+        expect_extra={"dossier_merge_attempt": replacement},
+    )
+    assert done is not None
+    got = store.get(d2.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_reconcile") is None
+    assert (got.model_extra or {}).get("dossier_merge_attempt") is None

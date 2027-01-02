@@ -223,3 +223,62 @@ def test_patch_extra_expectations_make_a_conditional_claim(store: object) -> Non
     assert got.resolved_reason == "owner withdrew"
     assert (got.model_extra or {}).get("other") is None
     assert (got.model_extra or {}).get(ATTEMPT_KEY) == claim[ATTEMPT_KEY]
+
+
+def test_patch_extra_binds_the_pr_url_and_attempt_cas_on_postgres(store: object) -> None:
+    """#534 r11, on real Postgres: the claim binds the record's PR
+    URL exactly (absent-vs-present included), and the guarded
+    settles refuse outright when the companion attempt they would
+    clear has been replaced — the checks ride the same FOR UPDATE
+    read as the write, so no race fits between them."""
+    s = store  # type: ignore[assignment]
+    d = _decision()
+    d.pr_url = "https://github.test/pr/7"
+    s.save(d)  # type: ignore[attr-defined]
+    assert (
+        s.patch_extra(d.id, {"x": 1}, expect_tenant=T, expect_pr_url=None)  # type: ignore[attr-defined]
+        is None
+    )
+    assert (
+        s.patch_extra(d.id, {"x": 1}, expect_tenant=T, expect_pr_url="https://github.test/pr/7")  # type: ignore[attr-defined]
+        is not None
+    )
+    legacy = _decision()
+    s.save(legacy)  # type: ignore[attr-defined]
+    assert (
+        s.patch_extra(legacy.id, {"x": 1}, expect_tenant=T, expect_pr_url=None)  # type: ignore[attr-defined]
+        is not None
+    )
+    mine = {"attempt_id": "mine", "state": "confirmed"}
+    replacement = {"attempt_id": "replacement", "state": "intent"}
+    d2 = _decision()
+    d2.__pydantic_extra__ = {ATTEMPT_KEY: dict(replacement)}
+    s.save(d2)  # type: ignore[attr-defined]
+    s.update_status(d2.id, DecisionStatus.APPROVED, reason="approved")  # type: ignore[attr-defined]
+    assert (
+        s.settle_guarded(  # type: ignore[attr-defined]
+            d2.id,
+            expect_tenant=T,
+            origin_status=DecisionStatus.APPROVED,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
+            clear_keys=(ATTEMPT_KEY,),
+            expect_extra={ATTEMPT_KEY: mine},
+        )
+        is None
+    )
+    got = s.get(d2.id)  # type: ignore[attr-defined]
+    assert got.status is DecisionStatus.APPROVED
+    assert (got.model_extra or {}).get(ATTEMPT_KEY) == replacement
+    done = s.settle_guarded(  # type: ignore[attr-defined]
+        d2.id,
+        expect_tenant=T,
+        origin_status=DecisionStatus.APPROVED,
+        target_status=DecisionStatus.EXECUTED,
+        reason="merged",
+        clear_keys=(ATTEMPT_KEY,),
+        expect_extra={ATTEMPT_KEY: replacement},
+    )
+    assert done is not None and done.status is DecisionStatus.EXECUTED
+    got = s.get(d2.id)  # type: ignore[attr-defined]
+    assert (got.model_extra or {}).get(ATTEMPT_KEY) is None

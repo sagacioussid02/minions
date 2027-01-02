@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from minions.models.decision import Decision, DecisionStatus
@@ -42,6 +43,12 @@ def keep_proposal_content(existing: dict, incoming: dict) -> dict:
         if existing.get(field) is not None:
             merged[field] = existing[field]
     return merged
+
+
+#: Sentinel for "the caller placed no expectation on this field"
+#: (#534 r11): distinct from None, which is itself an expectation —
+#: a legacy record's absent value must match an expected None exactly.
+NO_EXPECTATION: Any = object()
 
 
 def tenant_matches(stored: object, expect: object) -> bool:
@@ -197,6 +204,7 @@ class DecisionStore:
         target_status: DecisionStatus | None = None,
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None:
         """Finish a marked recovery in one conditional write (#534 r8).
 
@@ -214,7 +222,14 @@ class DecisionStore:
         keys) is then cleared. The record written back is the one just
         read under the lock, never a caller's stale copy, so an owner
         answer that landed mid-recovery is never overwritten by the
-        recovery's settle or by its marker clear."""
+        recovery's settle or by its marker clear.
+
+        ``expect_extra`` (#534 r11) adds the caller's exact expectation
+        of further extras — the merge attempt the finish would clear
+        under ``also_clear`` — checked in the same locked step: a
+        companion record replaced by another writer refuses the whole
+        finish, so a stale caller never settles over, or clears,
+        another writer's claim."""
         with self._locked():
             d = self.get(decision_id)
             if d is None:
@@ -222,6 +237,15 @@ class DecisionStore:
             if (d.model_extra or {}).get(mark_key) != expect_mark:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # A companion record the finish would also clear — the
+                # dossier merge attempt (#534 r11) — is no longer the
+                # exact one this caller read: it was replaced by
+                # another writer, and clearing it would erase that
+                # writer's claim. Nothing is written.
                 return None
             if (
                 target_status is not None
@@ -249,6 +273,7 @@ class DecisionStore:
         expect_project: str | None = None,
         expect_extra: dict[str, object] | None = None,
         expect_absent: tuple[str, ...] = (),
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Merge ``changes`` into a record's extras in one guarded
         write (#534 r9).
@@ -275,7 +300,14 @@ class DecisionStore:
         answer that lands before the claim — even inside the claim's
         own write window — refuses the claim before any external
         effect. A status read on an earlier snapshot could never
-        promise that; the check and the write are one step."""
+        promise that; the check and the write are one step.
+
+        The claim's expectations grew in #534 r11: the exact persisted
+        pin it sends on (PR number, head, target path, and the PR URL
+        as a field, via ``expect_pr_url`` — an expected None matching
+        only a stored None) is checked in the same step, so a pin
+        updated inside the claim's own window refuses it too."""
+
         with self._locked():
             d = self.get(decision_id)
             if d is None:
@@ -285,6 +317,12 @@ class DecisionStore:
             if expect_status is not None and d.status is not expect_status:
                 return None
             if expect_project is not None and d.project != expect_project:
+                return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL is part of the identity the
+                # caller read (#534 r11): an expected None binds a
+                # legacy record that carries no URL, exactly — an
+                # absent-vs-present mismatch refuses like any other.
                 return None
             extra = dict(d.__pydantic_extra__ or {})
             if expect_extra is not None and any(
@@ -307,6 +345,7 @@ class DecisionStore:
         target_status: DecisionStatus,
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None:
         """Settle a record in one conditional write, guarded by its
         current status (#534 r9).
@@ -322,12 +361,26 @@ class DecisionStore:
         is the one just read under the lock, never a caller's stale
         copy. Returns the record as stored after the write, or None —
         with nothing written — when the record is missing or the
-        tenant does not bind."""
+        tenant does not bind.
+
+        ``expect_extra`` (#534 r11) adds the caller's exact expectation
+        of further extras — the merge attempt a ``clear_keys`` clear
+        would erase — checked in the same locked step, so a settle
+        never clears another writer's replacement claim."""
+
         with self._locked():
             d = self.get(decision_id)
             if d is None:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # A companion record the settle would clear — the
+                # dossier merge attempt (#534 r11) — was replaced by
+                # another writer: this caller's clear would erase
+                # that writer's claim, so nothing is written.
                 return None
             if d.status is origin_status:
                 d.status = target_status

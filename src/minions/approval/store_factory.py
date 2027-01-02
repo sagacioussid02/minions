@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
+from minions.approval.store import NO_EXPECTATION
 from minions.db.connection import has_database_url
 from minions.db.enforcement import guard_store_fallback
 from minions.models.decision import Decision, DecisionStatus
@@ -53,6 +54,7 @@ class DecisionStoreLike(Protocol):
         target_status: DecisionStatus | None = None,
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None: ...
     def patch_extra(
         self,
@@ -64,6 +66,7 @@ class DecisionStoreLike(Protocol):
         expect_project: str | None = None,
         expect_extra: dict[str, object] | None = None,
         expect_absent: tuple[str, ...] = (),
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None: ...
     def settle_guarded(
         self,
@@ -74,6 +77,7 @@ class DecisionStoreLike(Protocol):
         target_status: DecisionStatus,
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None: ...
 
 

@@ -2083,15 +2083,22 @@ class _MergeThen502GitHub(FakeGitHub):
 def test_an_ambiguous_merge_response_is_never_called_a_hand_merge(
     tmp_path: Path,
 ) -> None:
-    """Regression (#534 r10, Dot HOLD point 3): a 502 after the merge
-    actually landed is not proof of refusal. In r9 the handler
-    treated every GitHubError alike: it cleared the attempt, and the
-    next pass — finding a merged PR and no attempt — settled the
-    ask "merged by hand" over the crew's one real effect. An
-    ambiguous response (a 5xx, a transport loss) now keeps the
-    attempt, marked SENT, for read-only reconciliation: the next
-    pass credits the crew's sent effect to the crew, and the
-    uncertain effect is never resent."""
+    """Regression (#534 r10, Dot HOLD point 3; expectation corrected
+    in r11, Dot HOLD point 1): a 502 after the merge actually
+    landed is not proof of refusal. In r9 the handler treated every
+    GitHubError alike: it cleared the attempt, and the next pass —
+    finding a merged PR and no attempt — settled the ask "merged
+    by hand" over the crew's one real effect. An ambiguous response
+    (a 5xx, a transport loss) now keeps the attempt, marked SENT,
+    for read-only reconciliation, and the uncertain effect is never
+    resent. But the r10 expectation — the next pass credits the
+    crew — asserted a cause the record cannot support (#534 r11):
+    a sent attempt is only a possible effect, and its record is
+    identical when the endpoint never applied the request at all,
+    so the observation settles with the origin UNVERIFIED and the
+    attempt preserved as the unknown trace. Only a success response
+    durably bound to the attempt (its confirmed state) credits the
+    crew."""
     w = World(tmp_path)
     draft, decision = w.open()
     w.decide(decision, DecisionStatus.APPROVED)
@@ -2108,8 +2115,10 @@ def test_an_ambiguous_merge_response_is_never_called_a_hand_merge(
     assert len(w.gh.merged) == 1
     assert w.status(decision) == DecisionStatus.EXECUTED
     stored = w.decisions.get(decision.id)
-    assert stored is not None and stored.resolved_reason == "merged"
-    assert not (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert stored is not None and stored.resolved_reason == "merged; origin unverified"
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert attempt and attempt.get("state") == "unknown"
+    assert attempt.get("origin") == "unknown"
     assert _observed(w, draft).status is DossierStatus.MERGED
     assert w.sweep() == []
 
@@ -2153,4 +2162,173 @@ def test_an_approved_external_merge_without_an_attempt_is_unattributed(
     assert w.status(decision) == DecisionStatus.EXECUTED
     stored = w.decisions.get(decision.id)
     assert stored is not None and stored.resolved_reason == "merged; origin unverified"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+# ---- attribution is proven or unknown; the claim binds the pin (#534 r11) ----
+
+
+class _Unapplied502GitHub(FakeGitHub):
+    """The merge endpoint sees one request and answers 502 WITHOUT
+    applying it: the PR stays open and no crew effect exists
+    anywhere (#534 r11, Dot HOLD point 1)."""
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        self.merge_calls.append((number, sha))
+        raise GitHubError("response lost", status_code=502)
+
+
+def test_a_sent_but_unapplied_attempt_never_credits_the_crew(tmp_path: Path) -> None:
+    """Regression (#534 r11, Dot HOLD point 1): a sent request is
+    only a possible effect, not actor evidence. The endpoint saw
+    one request, returned 502 without applying it; the PR stayed
+    open with zero crew effects. An external actor later merges the
+    same exact head — and in r10 the sweep read the standing SENT
+    attempt, settled EXECUTED / "merged" and cleared the attempt:
+    the crew credited with a merge it provably did not effect. The
+    same observation must be origin unverified for both
+    real-effect/response-lost and no-effect/response-lost unless a
+    success response durably bound to this attempt (or another
+    authoritative receipt) exists. The uncertain attempt is kept as
+    the trace, never resent."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    gh = _Unapplied502GitHub(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    gh.merge_calls = []
+    w.gh = gh
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert gh.merge_calls == [(w.gh.prs[0].number, w.gh.prs[0].head_sha)]
+    assert w.gh.prs[0].merged is False
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY) if stored else None
+    assert attempt and attempt.get("state") == "sent"
+    # An external actor merges the same exact head.
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(gh.merge_calls) == 1  # the uncertain effect is never resent
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged; origin unverified"
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert attempt and attempt.get("state") == "unknown"
+    assert attempt.get("origin") == "unknown"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+class _PinChangesBeforeClaim:
+    """Delegates to the real decision store; the moment a pass tries
+    to commit its merge claim, the stored approval's pinned head is
+    updated to a newly pinned head on the same approved decision and
+    draft (#534 r11, Dot HOLD point 2)."""
+
+    def __init__(self, inner: DecisionStore, decision_id: Any) -> None:
+        self._inner = inner
+        self._decision_id = decision_id
+        self.fired = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def patch_extra(self, decision_id: Any, changes: dict[str, Any], **kw: Any) -> Any:
+        if not self.fired and kw.get("expect_absent") and changes.get(ATTEMPT_KEY):
+            self.fired = True
+            self._inner.patch_extra(
+                self._decision_id,
+                {HEAD_SHA_KEY: "newly-pinned-head"},
+                expect_tenant=TENANT,
+            )
+        return self._inner.patch_extra(decision_id, changes, **kw)
+
+
+def test_a_changed_approval_pin_before_the_claim_refuses_the_merge(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r11, Dot HOLD point 2): the claim must bind
+    the exact approval it sends on. In r10 the claim guarded status,
+    tenant, project, draft and attempt-absence — but not the stored
+    PR number, URL, head or target path, so a pin updated in the
+    claim's own write window left the claim standing and the pass
+    merged on the stale copy's head. Every exact persisted pin field
+    (including a legacy absent-vs-present URL) is part of the same
+    CAS: a mismatch refuses the claim before any external effect."""
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    racing = _PinChangesBeforeClaim(w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, decision_store=racing)
+    assert racing.fired
+    assert out.action == "waiting"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert (stored.model_extra or {}).get(HEAD_SHA_KEY) == "newly-pinned-head"
+    assert not (stored.model_extra or {}).get(ATTEMPT_KEY)
+
+
+class _ReplacesAttemptDuringMerge(FakeGitHub):
+    """A successful merge on the wire; while the response is in
+    flight, another writer installs a replacement attempt — same PR,
+    another head — on the stored decision (#534 r11, Dot HOLD
+    point 3)."""
+
+    REPLACEMENT = {
+        "effect": "merge_attempt",
+        "attempt_id": "replacement-attempt",
+        "state": "intent",
+        "pr_number": 7,
+        "pr_url": "https://github.test/pr/7",
+        "head_sha": "another-head",
+        "recorded_at": NOW.isoformat(),
+    }
+
+    def __init__(self, decisions: DecisionStore, decision_id: Any, **kw: Any) -> None:
+        super().__init__(**kw)
+        self._decisions = decisions
+        self._decision_id = decision_id
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        self._decisions.patch_extra(
+            self._decision_id,
+            {ATTEMPT_KEY: dict(self.REPLACEMENT)},
+            expect_tenant=TENANT,
+        )
+        return super().merge_pull_request(number=number, commit_title=commit_title, sha=sha)
+
+
+def test_a_replacement_attempt_survives_a_stale_passes_finish(tmp_path: Path) -> None:
+    """Regression (#534 r11, Dot HOLD point 3): attempt transitions
+    are per-attempt CAS writes, not tenant-only patches of a stale
+    copy. In r10 a replacement attempt installed during the merge
+    response was overwritten by the old copy's state patch and then
+    erased by the finish's marker/settle clear: final attempt None.
+    Every transition — state progression, definitive-failure clear,
+    reconcile marker install and settlement/cleanup — is guarded by
+    the exact current attempt (a unique attempt id; for a legacy
+    attempt with no id, scoped marker equality), so the stale pass
+    settles its own confirmed effect and clears its own marker, and
+    the replacement attempt stands preserved, unchanged."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh = _ReplacesAttemptDuringMerge(
+        w.decisions, decision.id, prs=w.gh.prs, pr_files=w.gh.pr_files
+    )
+    (out,) = w.sweep()
+    assert out.action == "merged"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert (stored.model_extra or {}).get(ATTEMPT_KEY) == (_ReplacesAttemptDuringMerge.REPLACEMENT)
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
     assert _observed(w, draft).status is DossierStatus.MERGED

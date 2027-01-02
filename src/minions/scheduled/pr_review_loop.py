@@ -20,6 +20,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -1564,7 +1565,12 @@ def _save_extra(store: Any, decision: Decision, **changes: Any) -> None:
 #: only when the record carries evidence for it: the crew's cause
 #: when a standing attempt proves the crew's effect, and otherwise
 #: the unverified cause — never a human inferred from the absence
-#: of an attempt, never the crew inferred from a bare intent.
+#: of an attempt, never the crew inferred from a bare intent, and
+#: (#534 r11) never the crew inferred from a dispatched request
+#: whose response was lost: a sent attempt is only a possible
+#: effect, identical in the record whether the merge landed or
+#: never happened, so only a confirmed attempt — the merge's own
+#: success response, durably recorded — proves the crew's effect.
 MERGE_CAUSE_CREW = "merged"
 MERGE_CAUSE_UNKNOWN = "merged; origin unverified"
 MERGE_CAUSE_UNKNOWN_LONG = "the dossier PR was merged; origin unverified"
@@ -1572,21 +1578,26 @@ MERGE_CAUSE_UNKNOWN_LONG = "the dossier PR was merged; origin unverified"
 
 def _attempt_attribution(decision: Decision, *, number: int, head_sha: str | None) -> str:
     """What a standing merge attempt proves about a merge observed
-    after the fact (#534 r10).
+    after the fact (#534 r10, narrowed in r11).
 
-    The attempt is a small state machine, and only its later states
-    are evidence of an effect. ``confirmed`` — the merge call
-    returned success and that receipt was recorded on the attempt
-    before anything else was written — and ``sent`` — the call was
-    dispatched and its response lost, ambiguous, but the crew's
-    request is the one effect known to have been aimed at this
-    exact PR number, URL and head — credit the merge to the crew.
-    ``intent`` (claimed, possibly never sent: a crash between the
-    claim and the wire leaves exactly that record behind while an
-    external actor merges), a legacy attempt carrying no state, an
-    attempt for another PR or head, and no attempt at all prove
-    nothing about who merged: the origin stays unverified, and the
-    absence of an attempt is never evidence of a human.
+    The attempt is a small state machine, and only one state is
+    evidence of an effect. ``confirmed`` — the merge call returned
+    success and that receipt was recorded on the attempt before
+    anything else was written — credits the merge to the crew.
+    ``sent`` — the call was dispatched and its response lost —
+    proves nothing about who merged (#534 r11): the record it
+    leaves is identical for a merge that landed and one that never
+    happened, so when an external actor merges the same head while
+    a sent attempt stands, crediting the crew asserts an effect
+    that may not exist. ``intent`` (claimed, possibly never sent:
+    a crash between the claim and the wire leaves exactly that
+    record behind while an external actor merges), a legacy attempt
+    carrying no state, an attempt for another PR or head, and no
+    attempt at all likewise prove nothing: the origin stays
+    unverified, and the absence of an attempt is never evidence of
+    a human. Only an authoritative receipt bound to the attempt —
+    its confirmed state, recorded from the merge's own success
+    response — upgrades the origin.
     """
     from minions.dossiers.pr import ATTEMPT_KEY
 
@@ -1597,17 +1608,22 @@ def _attempt_attribution(decision: Decision, *, number: int, head_sha: str | Non
         and attempt.get("pr_number") == number
         and (not ask_url or attempt.get("pr_url") == ask_url)
         and attempt.get("head_sha") == head_sha
-        and attempt.get("state") in ("sent", "confirmed")
+        and attempt.get("state") == "confirmed"
     ):
         return MERGE_CAUSE_CREW
     return MERGE_CAUSE_UNKNOWN
 
 
-def _patch_attempt_state(decision_store: Any, decision: Decision, state: str) -> None:
+def _patch_attempt_state(decision_store: Any, decision: Decision, state: str) -> bool:
     """Advance the standing attempt's state in place (#534 r10).
 
-    A guarded patch of the record as stored, like every write on
-    this path — never a save of this pass's stale copy. A failure is
+    The advance is a per-attempt CAS (#534 r11): the write lands
+    only while the stored attempt is still exactly the one this
+    pass read — its unique ``attempt_id``, or, for a legacy attempt
+    carrying no id, the whole attempt value by scoped equality. A
+    replacement attempt installed by another writer refuses the
+    write, and this pass's stale progression never overwrites it.
+    Returns True when the transition landed. A failure is
     logged, never swallowed: the caller degrades honestly (a lost
     ``confirmed`` leaves the attempt at ``intent``, and a later
     observation of the merge then records the origin unverified
@@ -1616,12 +1632,13 @@ def _patch_attempt_state(decision_store: Any, decision: Decision, state: str) ->
 
     attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
     if not isinstance(attempt, dict) or attempt.get("state") == state:
-        return
+        return False
     try:
-        decision_store.patch_extra(
+        patched = decision_store.patch_extra(
             decision.id,
             {ATTEMPT_KEY: {**attempt, "state": state}},
             expect_tenant=decision.tenant_id,
+            expect_extra={ATTEMPT_KEY: attempt},
         )
     except Exception:  # noqa: BLE001 - logged; the attribution degrades, nothing breaks
         logger.warning(
@@ -1630,6 +1647,39 @@ def _patch_attempt_state(decision_store: Any, decision: Decision, state: str) ->
             state,
             exc_info=True,
         )
+        return False
+    return patched is not None
+
+
+def _clear_attempt_cas(decision_store: Any, decision: Decision) -> bool:
+    """Clear this pass's merge attempt, and only this pass's
+    (#534 r11).
+
+    The clear is guarded by the exact attempt this pass read — its
+    unique id, or scoped equality for a legacy attempt — in the
+    same conditional write: a replacement attempt installed by
+    another writer is not this pass's to erase, and stands
+    preserved. Returns True when the clear landed."""
+    from minions.dossiers.pr import ATTEMPT_KEY
+
+    attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+    if not isinstance(attempt, dict):
+        return False
+    try:
+        patched = decision_store.patch_extra(
+            decision.id,
+            {ATTEMPT_KEY: None},
+            expect_tenant=decision.tenant_id,
+            expect_extra={ATTEMPT_KEY: attempt},
+        )
+    except Exception:  # noqa: BLE001 - logged; the attempt stands for a later pass
+        logger.warning(
+            "dossier merge attempt for decision %s could not be cleared",
+            decision.id,
+            exc_info=True,
+        )
+        return False
+    return patched is not None
 
 
 def _mark_attempt_unknown(decision_store: Any, decision: Decision) -> None:
@@ -1654,9 +1704,24 @@ def _mark_attempt_unknown(decision_store: Any, decision: Decision) -> None:
         "resolved_at": datetime.now(tz=UTC).isoformat(),
     }
     with suppress(Exception):
-        decision_store.patch_extra(
-            decision.id, {ATTEMPT_KEY: resolved}, expect_tenant=decision.tenant_id
+        # A per-attempt CAS (#534 r11): the annotation lands only on
+        # the exact attempt this pass read, or — when the recovery's
+        # finish already cleared that attempt — onto its absence, so
+        # the trace is restored without ever overwriting or erasing
+        # a replacement attempt another writer installed.
+        patched = decision_store.patch_extra(
+            decision.id,
+            {ATTEMPT_KEY: resolved},
+            expect_tenant=decision.tenant_id,
+            expect_extra={ATTEMPT_KEY: attempt},
         )
+        if patched is None:
+            decision_store.patch_extra(
+                decision.id,
+                {ATTEMPT_KEY: resolved},
+                expect_tenant=decision.tenant_id,
+                expect_absent=(ATTEMPT_KEY,),
+            )
 
 
 def _transition_draft_lifecycle(
@@ -1824,7 +1889,14 @@ def merge_dossier_pr(
 
     Owner-approved class (task 5 census): the kill switch and the freeze
     gate this merge; crew consent does not."""
-    from minions.dossiers.pr import ATTEMPT_KEY, BLOCKED_KEY, RECONCILE_KEY, pinned
+    from minions.dossiers.pr import (
+        ATTEMPT_KEY,
+        BLOCKED_KEY,
+        HEAD_SHA_KEY,
+        PR_NUMBER_KEY,
+        RECONCILE_KEY,
+        pinned,
+    )
     from minions.models.dossier import DossierStatus
 
     def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
@@ -1837,7 +1909,20 @@ def merge_dossier_pr(
         write (#534 r9): the settle lands only on a record still
         standing at APPROVED, so a terminal owner answer that landed
         mid-pass is preserved exactly as stored — the first-pass
-        counterpart of the recovery's marked CAS."""
+        counterpart of the recovery's marked CAS.
+
+        When the settle would also clear the merge attempt, the
+        clear is a per-attempt CAS (#534 r11): the guarded write
+        carries this pass's exact attempt as an expectation, and if
+        another writer replaced the attempt mid-pass the write
+        refuses — the settle is then retried without the clear, so
+        the ask still settles and the replacement attempt stands
+        preserved for its own writer."""
+        attempt_guard: dict[str, Any] | None = None
+        if clear_attempt:
+            standing = _dossier_extra(decision).get(ATTEMPT_KEY)
+            if isinstance(standing, dict):
+                attempt_guard = {ATTEMPT_KEY: standing}
         done = decision_store.settle_guarded(
             decision.id,
             expect_tenant=decision.tenant_id,
@@ -1845,7 +1930,16 @@ def merge_dossier_pr(
             target_status=target,
             reason=reason,
             clear_keys=(ATTEMPT_KEY,) if clear_attempt else (),
+            expect_extra=attempt_guard,
         )
+        if done is None and attempt_guard is not None:
+            done = decision_store.settle_guarded(
+                decision.id,
+                expect_tenant=decision.tenant_id,
+                origin_status=DecisionStatus.APPROVED,
+                target_status=target,
+                reason=reason,
+            )
         if done is not None:
             decision.status = done.status
             decision.resolved_at = done.resolved_at
@@ -1866,15 +1960,17 @@ def merge_dossier_pr(
         # The observed outcome and the attribution are recorded
         # separately (#534 r10). The merge is a fact of this read.
         # Its origin is a claim the record must carry evidence for:
-        # a standing attempt in a state that proves the crew's
-        # effect — confirmed on the merge's own response, or sent
-        # with the response lost — credits the crew; a bare intent
-        # (claimed, possibly never sent) and no attempt at all both
-        # leave the origin unverified. In r9 any bound attempt
-        # settled the ask with the crew's cause and the absence of
-        # one asserted "merged by hand": causality inferred from an
-        # intent that may never have reached the wire, and a human
-        # inferred from missing evidence. Neither inference survives.
+        # only a standing attempt CONFIRMED on the merge's own
+        # success response credits the crew. A sent attempt — the
+        # request dispatched, its response lost — is only a possible
+        # effect, identical in the record whether the merge landed
+        # or never happened (#534 r11); a bare intent (claimed,
+        # possibly never sent) and no attempt at all likewise leave
+        # the origin unverified. In r9 any bound attempt settled the
+        # ask with the crew's cause and the absence of one asserted
+        # "merged by hand": causality inferred from an intent that
+        # may never have reached the wire, and a human inferred from
+        # missing evidence. Neither inference survives.
         cause = _attempt_attribution(decision, number=number, head_sha=head_sha)
         crew_attempt = cause == MERGE_CAUSE_CREW
         if not _terminal_evidence_recorded(
@@ -1970,24 +2066,44 @@ def merge_dossier_pr(
     # no lock is held across the network call — the claim is the
     # last write before it, and the merge call itself is pinned to
     # the claimed head.
-    from minions.dossiers.refresh import DRAFT_ID_KEY
+    #
+    # The claim also binds the exact approval it sends on (#534
+    # r11): every persisted pin field this pass read — the PR
+    # number, the head, the target path, the linked draft, and the
+    # record's PR URL as a field, an expected None binding a legacy
+    # record that carries none exactly — is an expectation of the
+    # same CAS. In r10 the pin itself was unguarded: a re-pin
+    # landing in the claim's own write window left the claim
+    # standing, and the pass merged on its stale copy's head — a
+    # different approval than the one currently stored. A stale
+    # copy must never merge on a changed pin.
+    from minions.dossiers.refresh import DRAFT_ID_KEY, TARGET_PATH_KEY
 
     draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
     attempt = {
         "effect": "merge_attempt",
+        "attempt_id": uuid4().hex,
         "state": "intent",
         "pr_number": number,
         "pr_url": pr.html_url,
         "head_sha": head_sha,
         "recorded_at": (now or datetime.now(tz=UTC)).isoformat(),
     }
+    pin_expectation: dict[str, Any] = {
+        PR_NUMBER_KEY: number,
+        HEAD_SHA_KEY: head_sha,
+        TARGET_PATH_KEY: path,
+    }
+    if draft_id:
+        pin_expectation[DRAFT_ID_KEY] = draft_id
     claimed = decision_store.patch_extra(
         decision.id,
         {ATTEMPT_KEY: attempt},
         expect_tenant=decision.tenant_id,
         expect_status=DecisionStatus.APPROVED,
         expect_project=decision.project,
-        expect_extra={DRAFT_ID_KEY: draft_id} if draft_id else None,
+        expect_extra=pin_expectation,
+        expect_pr_url=decision.pr_url,
         expect_absent=(ATTEMPT_KEY,),
     )
     if claimed is None:
@@ -2016,7 +2132,12 @@ def merge_dossier_pr(
             # head) for read-only reconciliation: a later pass
             # observes the PR and settles from the record. The
             # uncertain effect is never resent — the claim CAS
-            # refuses a second claim while this attempt stands.
+            # refuses a second claim while this attempt stands. And
+            # the observation settles with the origin UNVERIFIED
+            # (#534 r11): sent is only a possible effect, identical
+            # in the record whether the merge landed or never
+            # happened, so it never credits the crew — only a
+            # confirmed success response does.
             _patch_attempt_state(decision_store, decision, "sent")
             reason = (
                 f"GitHub's answer to the merge was lost ({e}); "
@@ -2030,17 +2151,18 @@ def merge_dossier_pr(
         # A definitive refusal — branch protection, a moved head, a
         # conflict: the effect provably did not happen, so the
         # attempt is cleared (it effected nothing) and the refusal is
-        # recorded once. The owner merges by hand.
+        # recorded once. The owner merges by hand. The clear is a
+        # per-attempt CAS (#534 r11): only this pass's own attempt is
+        # erased — a replacement installed by another writer stands.
         reason = f"GitHub refused the merge: {e}"[:300]
-        changes: dict[str, Any] = {ATTEMPT_KEY: None}
         if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
-            changes[BLOCKED_KEY] = reason
-        decision_store.patch_extra(decision.id, changes, expect_tenant=decision.tenant_id)
+            decision_store.patch_extra(
+                decision.id, {BLOCKED_KEY: reason}, expect_tenant=decision.tenant_id
+            )
+        _clear_attempt_cas(decision_store, decision)
         return out("blocked", reason)
     if not merged:
-        decision_store.patch_extra(
-            decision.id, {ATTEMPT_KEY: None}, expect_tenant=decision.tenant_id
-        )
+        _clear_attempt_cas(decision_store, decision)
         return out("blocked", "GitHub did not merge it")
     # The merge call returned success: that response is the receipt,
     # and it is recorded on the attempt BEFORE anything else is
@@ -2048,8 +2170,14 @@ def merge_dossier_pr(
     # is lost, the observing pass still finds a CONFIRMED attempt and
     # credits the crew. A crash in the narrow window before this
     # patch degrades the attribution to unverified — honestly, since
-    # the receipt then exists nowhere durable.
-    _patch_attempt_state(decision_store, decision, "confirmed")
+    # the receipt then exists nowhere durable. The recording is a
+    # per-attempt CAS (#534 r11): if another writer replaced the
+    # attempt while the response was in flight, the confirmation
+    # does not land on the replacement — this pass's effect is
+    # still settled below from its own response, but the newer
+    # attempt is left standing, untouched, for its own writer.
+    attempt_confirmed = _patch_attempt_state(decision_store, decision, "confirmed")
+    confirmed_attempt = {**attempt, "state": "confirmed"}
     # The merge is executed and irreversible: the effect is recorded on
     # the ask itself (EXECUTED below) and never replayed. The draft is
     # touched only through the identity-bound terminal CAS — the
@@ -2115,6 +2243,13 @@ def merge_dossier_pr(
         pr_url=pr.html_url,
     )
     if reconciled and marker is not None:
+        # The finish's clear of the attempt is a per-attempt CAS
+        # (#534 r11): the marked write carries this pass's confirmed
+        # attempt as an expectation, so it settles and clears only
+        # while the stored attempt is still this pass's own. If
+        # another writer replaced the attempt mid-finish, the write
+        # refuses and is retried without the clear — the ask and the
+        # marker settle, and the replacement attempt stands.
         done = decision_store.settle_marked(
             decision.id,
             mark_key=RECONCILE_KEY,
@@ -2123,8 +2258,19 @@ def merge_dossier_pr(
             origin_status=DecisionStatus.APPROVED,
             target_status=DecisionStatus.EXECUTED,
             reason="merged",
-            also_clear=(ATTEMPT_KEY,),
+            also_clear=(ATTEMPT_KEY,) if attempt_confirmed else (),
+            expect_extra={ATTEMPT_KEY: confirmed_attempt} if attempt_confirmed else None,
         )
+        if done is None and attempt_confirmed:
+            done = decision_store.settle_marked(
+                decision.id,
+                mark_key=RECONCILE_KEY,
+                expect_mark=marker,
+                expect_tenant=decision.tenant_id,
+                origin_status=DecisionStatus.APPROVED,
+                target_status=DecisionStatus.EXECUTED,
+                reason="merged",
+            )
         if done is None:
             # The marker this pass wrote was cleared or replaced by
             # another writer mid-finish: that writer owns the
@@ -2661,6 +2807,15 @@ def _reconcile_merged_dossier(
         now — and nothing was written; the pass waits rather than
         clear a marker it did not finish.
         """
+        # The fenced attempt the merge was recorded under (#534 r9)
+        # has done its work once the recovery completes — but its
+        # clear is a per-attempt CAS (#534 r11): the write carries
+        # the exact attempt this pass read, and a replacement
+        # installed by another writer refuses it. The finish is then
+        # retried without the clear: the marker and the settle land,
+        # and the replacement attempt stands for its own writer.
+        standing = _dossier_extra(decision).get(ATTEMPT_KEY)
+        attempt_guard = {ATTEMPT_KEY: standing} if isinstance(standing, dict) else None
         done = decision_store.settle_marked(
             decision.id,
             mark_key=RECONCILE_KEY,
@@ -2669,10 +2824,19 @@ def _reconcile_merged_dossier(
             origin_status=origin,
             target_status=settle_target,
             reason=recorded_reason if settle_target is not None else None,
-            # The fenced attempt the merge was recorded under (#534
-            # r9) has done its work once the recovery completes.
             also_clear=(ATTEMPT_KEY,),
+            expect_extra=attempt_guard,
         )
+        if done is None and attempt_guard is not None:
+            done = decision_store.settle_marked(
+                decision.id,
+                mark_key=RECONCILE_KEY,
+                expect_mark=raw_key,
+                expect_tenant=decision.tenant_id,
+                origin_status=origin,
+                target_status=settle_target,
+                reason=recorded_reason if settle_target is not None else None,
+            )
         if done is None:
             return False
         decision.status = done.status

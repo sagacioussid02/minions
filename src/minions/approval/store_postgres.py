@@ -9,7 +9,11 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from minions.approval.store import IMMUTABLE_PROPOSAL_FIELDS, tenant_matches
+from minions.approval.store import (
+    IMMUTABLE_PROPOSAL_FIELDS,
+    NO_EXPECTATION,
+    tenant_matches,
+)
 from minions.db.connection import connect
 from minions.db.tolerant import parse_rows
 from minions.models.decision import Decision, DecisionStatus
@@ -302,6 +306,7 @@ class PostgresDecisionStore:
         target_status: DecisionStatus | None = None,
         reason: str | None = None,
         also_clear: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None:
         """Finish a marked recovery in one conditional write (#534 r8).
 
@@ -333,6 +338,13 @@ class PostgresDecisionStore:
             if (d.model_extra or {}).get(mark_key) != expect_mark:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # The companion merge attempt this finish would clear
+                # was replaced by another writer (#534 r11): nothing
+                # is written, so the replacement claim stands.
                 return None
             patch: dict[str, object] = {mark_key: None}
             for key in also_clear:
@@ -370,6 +382,7 @@ class PostgresDecisionStore:
         expect_project: str | None = None,
         expect_extra: dict[str, object] | None = None,
         expect_absent: tuple[str, ...] = (),
+        expect_pr_url: object = NO_EXPECTATION,
     ) -> Decision | None:
         """Merge ``changes`` into a record's extras in one guarded
         write (#534 r9).
@@ -406,6 +419,10 @@ class PostgresDecisionStore:
                 return None
             if expect_project is not None and d.project != expect_project:
                 return None
+            if expect_pr_url is not NO_EXPECTATION and d.pr_url != expect_pr_url:
+                # The record's PR URL binds exactly (#534 r11),
+                # absent-vs-present included, in the same locked step.
+                return None
             extra = dict(d.model_extra or {})
             if expect_extra is not None and any(
                 extra.get(key) != value for key, value in expect_extra.items()
@@ -434,6 +451,7 @@ class PostgresDecisionStore:
         target_status: DecisionStatus,
         reason: str | None = None,
         clear_keys: tuple[str, ...] = (),
+        expect_extra: dict[str, object] | None = None,
     ) -> Decision | None:
         """Settle a record in one conditional write, guarded by its
         current status (#534 r9).
@@ -461,6 +479,13 @@ class PostgresDecisionStore:
                 return None
             d = _decision_from_row(*row)
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_extra is not None and any(
+                (d.model_extra or {}).get(key) != value for key, value in expect_extra.items()
+            ):
+                # The companion merge attempt this settle would clear
+                # was replaced by another writer (#534 r11): nothing
+                # is written, so the replacement claim stands.
                 return None
             patch: dict[str, object] = dict.fromkeys(clear_keys)
             if d.status is origin_status:
