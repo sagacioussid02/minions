@@ -49,9 +49,21 @@ Sidd's to approve. Paid work is not enabled by any task here.
   route facts from `notifier-proof-at-consent` (route states,
   per-route sequence and latest failure, consent state and
   generation, generation reset, typed-ask scope and the 24-hour
-  grant window, the two authority paths kept uncrossed). Corpus:
-  every scenario in that spec and in this one, plus the Dec 31
-  ruling cases. No gate's meaning changes. Medium risk.
+  grant window, the two authority paths kept uncrossed). The
+  transcription is gate by gate against the design's truth table,
+  not from the module docstring's summary: unread consent and
+  unread notifier proof defer (and in `on` mode are rewritten as
+  failures), a known failing autonomy or notifier gate defers in
+  shadow and fails in `on`, the scope gate defers when no scope is
+  recorded, every other gate fails on unread inputs, and the owner
+  hold covers `held_by_question` as well as changes-requested.
+  Corpus: every scenario in that spec and in this one, plus the
+  Dec 31 ruling cases, plus the gate-parity cases pinning each of
+  those behaviours in shadow and in `on` mode. No gate's meaning
+  changes, and no behaviour change is smuggled in as a
+  transcription: a decided change is marked in the table file as
+  an owned change and lands only through its own approved flip.
+  Medium risk.
 - [ ] **4. Domain 1 shadow (D6).** [DEFERRED — post-beta] Wrap the
   Python gate path and the web gate/consent readers to gather one
   snapshot of domain 1's facts and compute the policy verdict beside
@@ -67,7 +79,11 @@ Sidd's to approve. Paid work is not enabled by any task here.
   verdict bound to the merge's identity and fact digest, re-decides
   at dispatch — re-evaluating the table over freshly read facts with
   trusted current time inside its head and gate re-check (the
-  evaluation timestamp is never part of the digest) — and records
+  evaluation timestamp is never part of the digest) — and refuses a
+  verdict whose authority epoch has moved: a verdict earned under
+  a since-revoked epoch does not carry the effect even when the
+  fresh decision under the regranted epoch reaches the same
+  outcome, and takes a new verdict under the current epoch — and records
   digest, evaluation time, version, hash and reasons on the merge
   receipt; the hand-written web gate copy is deleted in the same
   change. The flip carries the domain's enforcement epoch: every
@@ -122,8 +138,11 @@ Sidd's to approve. Paid work is not enabled by any task here.
   where a scenario is about machinery rather than verdicts (CI diff
   check, generation totality and overlap / predicate-version
   validation, stale-version refusal, same-version stale-fact and
-  cross-identity refusal, grant re-decision across an advanced
-  clock (still valid, and expired), domain 2's in-transaction
+  cross-identity refusal, revoke-and-regrant refusal at the same
+  outcome, the gate-parity deferral cases (unread and known-failing
+  autonomy / notifier gates in shadow and in `on`, the question
+  hold, unread owner-hold inputs), grant re-decision across an
+  advanced clock (still valid, and expired), domain 2's in-transaction
   verdict (concurrent admission between preview and admit, an
   applicable bound omitted by the caller), the mixed-fleet fence,
   forward-only

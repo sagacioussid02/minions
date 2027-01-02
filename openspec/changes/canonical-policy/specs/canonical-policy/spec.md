@@ -78,15 +78,16 @@ Each domain SHALL have one fixture corpus of fact sets with expected full typed 
 
 The merge/notifier domain SHALL encode the eleven merge gates with the semantics `autonomy/gates.py` has today, unflattened. Its verdict SHALL be the source's typed verdict: an outcome of `would_merge`, `merge` or `left_for_owner`, the effective risk, and every gate's passed and deferred results. The domain SHALL preserve these semantics exactly:
 
-- a gate whose inputs cannot be read fails; a gate whose data does not exist yet is deferred, and a deferred gate SHALL block a real merge but SHALL NOT block a shadow `would_merge`;
+- each gate's unread behaviour SHALL be the source's own, gate by gate, as the design's truth table records: gates whose inputs cannot be read fail (risk and protected paths on unreadable files, ci on an unknown conclusion, reviewers_on_sha on unreadable reviews or head, owner_hold on unreadable labels or unreadable changes-requested / held-by-question inputs, freeze on an unreadable freeze state, budget on an unreadable budget state, secret_scan on an unreadable diff or scan), while the autonomy gate SHALL defer on unread consent and gate 11 SHALL defer on an unread notifier proof, in every mode; a gate whose data does not exist yet — the scope gate with no planned scope recorded — is deferred;
+- a deferred gate SHALL block a real merge but SHALL NOT block a shadow `would_merge`, and in `on` mode every deferred gate SHALL be rewritten as a failure ("not known, so a live merge waits") before the outcome is decided, so no deferral survives into an `on` verdict; a known failing autonomy or notifier gate SHALL be deferred in shadow mode — the shadow verdict records `would_merge` with the gate marked deferred — and SHALL be a plain failure in `on` mode;
 - `would_merge` SHALL exist only in shadow mode, as an observational outcome; it SHALL NOT be an executable allow, and no effect site SHALL act on it;
 - with the mode fact `off`, the outcome SHALL be `left_for_owner` regardless of the gates;
-- the reviewed head SHALL be the current head, and a human's unanswered changes-requested at that head SHALL block;
+- the reviewed head SHALL be the current head; the owner hold SHALL cover both a human's unanswered changes-requested at that head and a live question holding the PR (`held_by_question`), and either SHALL block;
 - the `notify_failed` fact SHALL keep its current effect on the outcome;
 - gate 11's route facts SHALL come from the notifier-proof spec: route state (UNPROVEN, PROVEN, DEGRADED, UNKNOWN) at the current config generation, the latest observation with its per-route sequence and the latest failure (an older success SHALL NOT clear a newer failure), consent state (none, active, expired, paused) and generation, and a typed merge ask's scope and grant window. UNKNOWN route state SHALL refuse. A `provider_accepted` observation at the current generation SHALL make the route PROVEN for gate 11 in Phase 1, labelled as provider acceptance;
 - the autonomous path and the owner path SHALL NOT cross: a manual or typed owner grant SHALL NOT satisfy the autonomous consent facts, and autonomous consent SHALL NOT be read as an owner grant.
 
-A typed, scoped merge ask within its grant window (the earlier of 24 hours and any existing authority's expiry) SHALL be decidable under the owner path; prose SHALL NOT be a fact this domain accepts as an ask. This domain's corpus SHALL include every scenario of the notifier-proof spec, including route generation binding, the sequence and last-failure rules, generation reset on a channel, recipient, provider or owner change, and consent revocation.
+A typed, scoped merge ask within its grant window (the earlier of 24 hours and any existing authority's expiry) SHALL be decidable under the owner path; prose SHALL NOT be a fact this domain accepts as an ask. This domain's corpus SHALL include every scenario of the notifier-proof spec, including route generation binding, the sequence and last-failure rules, generation reset on a channel, recipient, provider or owner change, and consent revocation, and the gate-parity cases: unread consent, unread notifier proof, a known failing autonomy gate and a known failing notifier gate in shadow and in `on` mode, the owner hold on a live question, and the owner hold with unread inputs.
 
 #### Scenario: Provider acceptance proves the route
 - **WHEN** the facts carry a `provider_accepted` observation at the route's current generation and consent in force
@@ -103,6 +104,30 @@ A typed, scoped merge ask within its grant window (the earlier of 24 hours and a
 #### Scenario: A deferred gate in shadow and in earnest
 - **WHEN** the facts carry one gate deferred (its data does not exist yet) and every other gate passing, first with the mode fact `shadow`, then with `on`
 - **THEN** the shadow verdict is `would_merge` with the gate marked deferred, and the `on` verdict is not `merge`: the same deferral that observation tolerates blocks the real merge
+
+#### Scenario: Unread consent defers
+- **WHEN** the consent fact carries the not-read marker and every other gate passes, first with the mode fact `shadow`, then with `on`
+- **THEN** the autonomy gate is failed and marked deferred in both modes: the shadow verdict is `would_merge`, and the `on` verdict is not `merge` — a live merge waits because consent is not known, and the reason names the unread consent
+
+#### Scenario: Unread notifier proof defers
+- **WHEN** the notifier proof fact carries the not-read marker and every other gate passes, first with the mode fact `shadow`, then with `on`
+- **THEN** gate 11 is failed and marked deferred in both modes: the shadow verdict is `would_merge`, and the `on` verdict is not `merge`
+
+#### Scenario: A failing consent in shadow and in earnest
+- **WHEN** consent is read and is not active (expired, paused or none) and every other gate passes, first with the mode fact `shadow`, then with `on`
+- **THEN** the shadow verdict is `would_merge` with the autonomy gate marked deferred — shadow records what the gates would do whatever the consent — and the `on` verdict is not `merge`
+
+#### Scenario: A failing notifier in shadow and in earnest
+- **WHEN** the notifier is read and not proven, or the last notification failed, and every other gate passes, first with the mode fact `shadow`, then with `on`
+- **THEN** the shadow verdict is `would_merge` with gate 11 marked deferred, and the `on` verdict is not `merge`
+
+#### Scenario: A live question holds the PR
+- **WHEN** the facts carry `held_by_question` for the PR, with labels read, no changes requested and no hold label
+- **THEN** the owner hold fails and the outcome is not `merge`: the hold covers a live question, not only a changes-requested review
+
+#### Scenario: Owner-hold inputs unreadable
+- **WHEN** the labels fact, or the changes-requested / held-by-question facts, carry the not-read marker
+- **THEN** the owner hold fails outright — it is not deferred in either mode: unreadable hold inputs fail the gate, unlike unread consent or notifier proof
 
 #### Scenario: The kill switch
 - **WHEN** the mode fact is `off` and every gate passes
@@ -172,7 +197,7 @@ The answer domain SHALL decide which effect, if any, an owner answer authorizes,
 
 Once a domain is flipped to enforcement, every effect site in that domain SHALL present a verdict from the current table version for the facts it acts on before effecting, and SHALL record the verdict, its reasons and its table version with the effect's existing receipt. An effect site handed a verdict from a stale table version SHALL refuse to act on it. Before the flip, the hard rule SHALL bind only the domain's already-wrapped sites, and the domain's rollout status SHALL be recorded in its table file.
 
-A verdict is evidence, not a capability. A verdict SHALL bind to one effect identity — the tenant, project and repo, and the PR and head, task, decision, question and revision the effect acts on, as the domain uses them — and to a canonical digest of the durable facts it judged, the consent or authorization epoch and every expiry instant among them; the evaluation timestamp SHALL NOT be part of the digest, because time always advances between verdict and effect and a digest over it would refuse every delayed effect on unchanged authority. Before effecting, the site SHALL re-decide: it SHALL re-read the current relevant facts and re-evaluate the table with trusted current time at the effect's own linearization point, inside the conditional claim that performs the effect (the answer record's compare-and-set for domain 3, the merge dispatch's head and gate re-check for domain 1), and the effect SHALL proceed only if the fresh decision yields the same typed outcome for the same effect identity. Facts that genuinely moved refuse through the fresh decision itself — revoked consent, an advanced head, an expiry instant now passed. For domain 2 there is no earlier verdict to re-decide: the enforced verdict SHALL be computed inside the admission transaction itself (per the domain 2 requirement), so computation and re-check are one act. A stale, foreign or missing verdict SHALL refuse; the site SHALL NOT fall back to the recorded verdict. The effect's receipt SHALL record the digest of the durable facts actually evaluated at the effect, the evaluation time, the table version, the content hash and the reasons, and SHALL NOT record any secret value — secrets are never facts.
+A verdict is evidence, not a capability. A verdict SHALL bind to one effect identity — the tenant, project and repo, and the PR and head, task, decision, question and revision the effect acts on, as the domain uses them — and to a canonical digest of the durable facts it judged, the consent or authorization epoch and every expiry instant among them; the evaluation timestamp SHALL NOT be part of the digest, because time always advances between verdict and effect and a digest over it would refuse every delayed effect on unchanged authority. Before effecting, the site SHALL re-decide: it SHALL re-read the current relevant facts and re-evaluate the table with trusted current time at the effect's own linearization point, inside the conditional claim that performs the effect (the answer record's compare-and-set for domain 3, the merge dispatch's head and gate re-check for domain 1), and the effect SHALL proceed only if the fresh decision yields the same typed outcome for the same effect identity AND under the same authority epoch the presented verdict was earned under. The epoch is part of the verdict's binding, not merely a digested fact: if the authority epoch has moved — consent revoked and regranted, a grant superseded — the presented verdict SHALL NOT carry the effect even when the fresh decision under the new epoch yields the same typed outcome, because outcome equality across epochs is not authority transfer; the effect SHALL require a new verdict earned under the current epoch. Facts that genuinely moved refuse through the fresh decision itself — revoked consent, an advanced head, an expiry instant now passed. For domain 2 there is no earlier verdict to re-decide: the enforced verdict SHALL be computed inside the admission transaction itself (per the domain 2 requirement), so computation and re-check are one act. A stale, foreign or missing verdict SHALL refuse; the site SHALL NOT fall back to the recorded verdict. The effect's receipt SHALL record the digest of the durable facts actually evaluated at the effect, the evaluation time, the table version, the content hash and the reasons, and SHALL NOT record any secret value — secrets are never facts.
 
 #### Scenario: A merge attempted on a stale verdict
 - **WHEN** a merge dispatch presents a verdict generated under an older table version than the current one
@@ -181,6 +206,10 @@ A verdict is evidence, not a capability. A verdict SHALL bind to one effect iden
 #### Scenario: Same version, stale facts
 - **WHEN** a verdict allows a merge under the current table version, and consent is revoked after the verdict is computed but before the dispatch effects
 - **THEN** the dispatch re-decides on the current facts, the fresh verdict refuses on the moved epoch, and no merge effects — the current table version does not rescue a verdict whose facts are gone
+
+#### Scenario: Consent revoked and regranted, same outcome
+- **WHEN** a verdict allowing a merge is earned under consent epoch E, consent is then revoked and regranted — the epoch now E+2 — for the same PR at the same head, and the old verdict is presented at dispatch, where a fresh decision under the new epoch would again allow
+- **THEN** the dispatch refuses the old verdict: its authority epoch is not the current one, and the same typed outcome under the new epoch does not transfer the old authority — the merge proceeds only on a new verdict earned under the current epoch
 
 #### Scenario: A verdict carried to another PR
 - **WHEN** a verdict computed for PR A at head H1 is presented to effect a merge of PR B, or of PR A at a different head
@@ -191,8 +220,8 @@ A verdict is evidence, not a capability. A verdict SHALL bind to one effect iden
 - **THEN** the re-decision, evaluating with current time past the expiry instant, refuses — even though the verdict was valid when computed
 
 #### Scenario: Time advanced, grant still valid
-- **WHEN** a verdict allows an effect under a grant, time advances before the effect, and the grant's expiry instant has not yet passed with every durable fact unchanged
-- **THEN** the re-decision at the effect yields the same typed outcome and the effect proceeds: the advanced clock alone is not a mismatch, and the receipt records the evaluation time and the digest of the durable facts actually evaluated
+- **WHEN** a verdict allows an effect under a grant, time advances before the effect, and the grant's expiry instant has not yet passed, with every durable fact and the authority epoch unchanged — clock-only elapsed time
+- **THEN** the re-decision at the effect yields the same typed outcome under the same epoch and the effect proceeds: the advanced clock alone is not a mismatch, and the receipt records the evaluation time and the digest of the durable facts actually evaluated
 
 #### Scenario: An auditable merge
 - **WHEN** a crew merge is effected under domain 1 after its flip

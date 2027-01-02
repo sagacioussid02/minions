@@ -8,14 +8,25 @@ builds on:
 - `src/minions/autonomy/gates.py` — the eleven merge gates as one pure
   Python function, `evaluate(GateInputs) -> Verdict`. A `Gate` is a
   name, a `passed` flag, a detail string and a `deferred` flag: a
-  deferred gate (its data does not exist yet) does not block a shadow
-  "would merge", but blocks a real merge. The `Verdict` carries an
-  outcome — `would_merge`, `merge` or `left_for_owner` — the
-  `effective_risk`, and every gate's result. Inputs include the
-  autonomy mode (`shadow` / `on` / `off`), the head SHA beside the
-  reviewed head SHA, a human's unanswered changes-requested flag, and
-  `notify_failed`. "A gate that cannot be read fails." Gate 11 is the
-  notifier gate. The risk floor, protected-path and secret-scan logic
+  deferred gate does not block a shadow "would merge", but blocks a
+  real merge. Deferral arises three ways in the source: the gate's
+  data does not exist yet (the scope gate, with no planned scope
+  recorded); an input carries the source's not-read marker (consent
+  for gate 8, the notifier proof for gate 11); or the gate is known
+  to fail in shadow mode (gates 8 and 11 again — shadow records what
+  the gates would do whatever the consent or the proof). In `on`
+  mode no deferral survives: every deferred gate is rewritten as a
+  failure ("not known, so a live merge waits") before the outcome
+  is decided. The `Verdict` carries an outcome — `would_merge`,
+  `merge` or `left_for_owner` — the `effective_risk`, and every
+  gate's result. Inputs include the autonomy mode (`shadow` / `on`
+  / `off`), the head SHA beside the reviewed head SHA, a human's
+  unanswered changes-requested flag, a live question holding the PR
+  (`held_by_question`), and `notify_failed`. The module docstring
+  summarizes the unread behaviour as "a gate that cannot be read
+  fails" — true for most gates, but gates 8 and 11 are the
+  exceptions that summary hides; D5's truth table, not the summary,
+  is what the table transcribes. Gate 11 is the notifier gate. The risk floor, protected-path and secret-scan logic
   the gates call lives in pure helpers in
   `src/minions/autonomy/risk.py` (`risk_floor`, `max_risk`,
   `protected_hits`, `scan_secrets`, `only_tests_or_docs`).
@@ -243,21 +254,66 @@ and `notify_failed`.
 The verdict is `evaluate()`'s own, unflattened: the outcome
 (`would_merge`, `merge`, `left_for_owner`), the effective risk, and
 every gate's passed / deferred result. The semantics the table must
-preserve exactly:
+preserve exactly, starting with each gate's behaviour when its
+inputs cannot be read and when they are read and failing. "Unread"
+below is the source's not-read marker on that gate's inputs — a
+distinct fact value under D3, not an absent fact:
 
-- a gate that cannot be read fails; a gate whose data does not exist
-  yet is deferred — deferred blocks a real merge but not a shadow
-  `would_merge`;
+| Gate | Inputs unread | Read and failing |
+| --- | --- | --- |
+| `risk` | changed files unreadable: fails | effective risk is high: fails |
+| `protected_paths` | changed files unreadable: fails | a protected path is hit: fails |
+| `scope` | no planned scope recorded: passes, deferred — except a low-risk tests-and-docs-only diff, which passes outright | scope mismatch: fails |
+| `ci` | no conclusion ("unknown"): fails | conclusion is not success: fails |
+| `reviewers_on_sha` | reviews or head SHA unreadable: fails | no approval on the current SHA: fails |
+| `owner_hold` | labels unreadable: fails; changes-requested or held-by-question unreadable: fails | changes requested: fails; a live question holds the PR: fails; hold label or `owner_must_merge`: fails |
+| `freeze` | freeze state unreadable: fails | freeze is active: fails |
+| `autonomy` | consent not read: fails, deferred; merges-today not read in `on`: fails | consent not active, or the daily cap reached: fails — deferred in shadow, a plain failure in `on`; mode `off`: fails (the kill switch, decided before consent is read) |
+| `budget` | budget state unreadable: fails | over a budget or the operator cap: fails |
+| `secret_scan` | changed files or the scan unreadable: fails | a secret pattern class is found: fails |
+| `notifier` | proof not read: fails, deferred; last-notification state not read in `on`: fails, deferred | not proven, or the last notification failed: fails — deferred in shadow, a plain failure in `on` |
+
+- deferred blocks a real merge but not a shadow `would_merge`: in
+  `on` mode every deferred gate is rewritten as a failure ("not
+  known, so a live merge waits") before the outcome is decided, so
+  no deferral survives into an `on` verdict;
+- a known failing `autonomy` or `notifier` gate is deferred in
+  shadow — the shadow verdict still records `would_merge`, with
+  the gate marked deferred — and is a plain failure in `on`. This
+  is the behaviour a blanket "unread fails" transcription would
+  silently destroy: shadow `would_merge` would stop being recorded
+  wherever consent or notifier proof is missing, and the shadow
+  telemetry the migration compares against would change before any
+  flip was approved;
 - `would_merge` exists only in shadow mode and is observational: it
   records what the gates would do and authorizes nothing, and no
   effect site may act on it;
 - `mode=off` yields `left_for_owner` regardless of the gates;
-- the reviewed head must be the current head, and an unanswered
-  human changes-requested at that head blocks;
+- the reviewed head must be the current head; the owner hold
+  (gate 6) covers an unanswered human changes-requested at that
+  head and a live question holding the PR (`held_by_question`),
+  and either blocks; the hold's own unread inputs fail the gate
+  outright, in neither mode deferred (truth table);
 - a failed notification (`notify_failed`) keeps its current effect
   on the outcome;
 - UNKNOWN route state refuses; `provider_accepted` at the current
-  generation proves the route in Phase 1.
+  generation proves the route in Phase 1. Gate 11 reads two fact
+  groups and they are not interchangeable: the `gates.py` notifier
+  inputs (proof read or not read; the last notification landed,
+  failed, or — in `on` — not read), whose not-read marker defers
+  per the truth table, and #834's route facts, where UNKNOWN is a
+  read value that refuses and a route record that cannot be read
+  at all is a missing required fact under D3.
+
+The truth table is a transcription, not a redesign: it changes no
+gate's observable behaviour in shadow or in `on`. If the team later
+decides a gate's behaviour should change — a notifier policy change
+is the expected candidate — that change is not a v1 table row: it
+is marked in the table file as an owned change and lands only
+through the separately approved flip that owns it. #834's Phase 1
+rule is not such a change: it decides what fact proves the route
+and was decided in #834; it does not alter when gate 11 defers,
+and the table alters neither.
 
 Two authority paths run through this domain and never cross. The
 autonomous path is the crew acting under consent and the gates. The
@@ -270,7 +326,12 @@ domain is mandatory and exact: every scenario of the #834 notifier
 spec — route generation binding, the per-route sequence and
 last-failure rules, generation reset on channel / recipient /
 provider / owner change, consent revocation — beside every scenario
-of this spec. The web stops evaluating its own copy: it gathers the
+of this spec. The truth table's parity cases are corpus cases like
+any other, in shadow and in `on` mode both: unread consent, unread
+notifier proof, known-failing autonomy and notifier gates, the
+owner hold on a live question, and the owner hold with unread
+inputs — so the deferral behaviour is pinned by the corpus, not
+approximated by reviewers. The web stops evaluating its own copy: it gathers the
 same facts and calls the generated TypeScript module.
 
 **Domain 2 — cost-cap bounds verdicts.** Facts are, per bound: the
@@ -358,8 +419,10 @@ effect site re-checks both at the moment of the effect:
 
 - the verdict names its effect identity: the tenant, project and
   repo, and the PR and head, task, decision, question and revision
-  the domain's effect acts on. A verdict presented for any other
-  identity is foreign and refuses;
+  the domain's effect acts on — and the authority it was earned
+  under: the consent or authorization epoch in force when it was
+  decided. A verdict presented for any other identity, or under
+  any other epoch, is foreign and refuses;
 - the verdict carries a canonical digest of the durable facts it
   judged (D3), with the consent / authorization epoch and every
   expiry instant among them. The evaluation timestamp is not in
@@ -371,13 +434,26 @@ effect site re-checks both at the moment of the effect:
   site re-reads the current relevant facts and re-evaluates the
   table with trusted current time, and the effect proceeds only if
   the fresh decision yields the same typed outcome for the same
-  effect identity. Anything that genuinely moved still refuses,
-  because the fresh facts judge differently: revoked consent
-  refuses on the consent facts, an advanced head refuses on the
-  head fact and the identity binding, a grant whose expiry instant
-  has passed refuses on the re-decision's own time comparison.
-  Stale, foreign or missing evidence all refuse; the site never
-  falls back to the recorded verdict;
+  effect identity. Same outcome is necessary, not sufficient: the
+  re-decision must also find the authority the presented verdict
+  was earned under still in force. If the consent or authorization
+  epoch has moved since the verdict — consent revoked and then
+  regranted, a grant superseded by a new one — the old verdict
+  does not carry the effect, even when the fresh decision under
+  the new epoch yields the same typed outcome for the same effect
+  identity: authority does not transfer between epochs by outcome
+  equality. The site refuses the old verdict, and the effect
+  proceeds, if at all, on a new verdict earned under the current
+  epoch. A moved epoch will often make the fresh decision refuse
+  on its own facts; the fence exists for the case it does not —
+  the regrant that restores the same outcome. Anything that
+  genuinely moved still refuses, because the fresh facts judge
+  differently: revoked consent refuses on the consent facts, an
+  advanced head refuses on the head fact and the identity binding,
+  a grant whose expiry instant has passed refuses on the
+  re-decision's own time comparison. Stale, foreign or missing
+  evidence all refuse; the site never falls back to the recorded
+  verdict;
 - the re-decision happens at the effect's own linearization point,
   as part of the conditional claim that performs the effect: in
   the answer record's compare-and-set for domain 3, and in the

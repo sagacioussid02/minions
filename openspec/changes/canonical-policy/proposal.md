@@ -35,8 +35,11 @@ is a bug that looks like a decision.
   allow/refuse. A `would_merge` is an observational outcome from
   shadow mode; it is never an executable allow.
 - Three domains in v1, in this order: (1) merge/notifier gate
-  decisions, encoding the eleven gates and gate 11's route state from
-  the merged #834 spec; (2) cost-cap bounds verdicts, consuming the
+  decisions, encoding the eleven gates — each gate's unread,
+  deferral and failing behaviour transcribed gate by gate, the
+  owner hold covering a live question as well as changes-requested
+  — and gate 11's route state from the merged #834 spec;
+  (2) cost-cap bounds verdicts, consuming the
   bounds registry the atomic-admission spec (B2) defines — the
   registry stays the source for caps, windows and scopes, this change
   does not redefine a single bound, and its enforced verdict is
@@ -51,13 +54,17 @@ is a bug that looks like a decision.
   happens only on a verdict from the current table version, presented
   by the effect site itself. A verdict is evidence, not a capability:
   it is bound to one effect identity (tenant, project, repo, PR, head,
-  task, decision, question, revision, as the domain uses them), and
+  task, decision, question, revision, as the domain uses them) and to
+  the authority epoch under which it was earned, and
   the effect site re-decides at the moment of the effect —
   re-evaluating the table over freshly read facts with trusted
   current time, inside that effect's own conditional claim — and
-  proceeds only when the fresh decision matches, so a stale, foreign
-  or expired verdict never carries an effect even when its table
-  version is current. The clock is never part of a verdict's fact
+  proceeds only when the fresh decision matches under that same
+  epoch. A verdict earned under a revoked epoch never authorizes
+  under a regranted one, even when the fresh decision reaches the
+  same outcome — that takes a new verdict — so a stale, foreign,
+  epoch-moved or expired verdict never carries an effect even when
+  its table version is current. The clock is never part of a verdict's fact
   digest; expiry is judged by the re-decision, not by a timestamp
   mismatch.
 - Each domain migrates shadow-first, mirroring B2: the policy verdict
