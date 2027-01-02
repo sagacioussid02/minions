@@ -36,8 +36,9 @@ either. HQ needs three things:
 - **F2. Serve receipt:** `/api/cost` logs what it sent, keyed by the platform
   request id, with no new table.
 - **F3. Serve-time fence and ledger-verifiable response:** before serializing
-  positive figures, the route checks them against a separately grouped
-  ledger result from the same snapshot. A read-only verifier recomputes them
+  any successful numeric response (zeros, signed and negative figures
+  included), the route checks it against a separately grouped ledger result
+  from the same snapshot. A read-only verifier recomputes them
   later where the ledger allows.
 - **F4. Deployment attestation:** a server-only signature over the body, so a
   body that didn't come from our server fails verification.
